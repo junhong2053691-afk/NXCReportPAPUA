@@ -20,6 +20,8 @@ function rowToPublic(row) {
     name: row.name,
     api_url: row.api_url || "",
     access_id: row.access_id || "",
+    // merchantId 不是机密（和 access_id 一样明文回填）。
+    merchant_id: row.merchant_id || "",
     access_token_set: Boolean(row.access_token),
     access_token_masked: maskToken(row.access_token),
     enabled: Boolean(row.enabled),
@@ -64,6 +66,8 @@ function getCompanyCredentials(db, id) {
     apiUrl: row.api_url,
     accessId: String(row.access_id),
     accessToken: String(row.access_token),
+    // 可选：空串时 platform.js 不发 merchantId 参数。
+    merchantId: String(row.merchant_id || "").trim(),
   };
 }
 
@@ -97,15 +101,18 @@ function upsertCompany(db, data) {
   // chat id 则是普通字段：传空字符串就是真的要清空收件人。
   const tgChats =
     data.telegram_chat_ids != null ? data.telegram_chat_ids : existing?.telegram_chat_ids || "";
+  // merchant_id 是普通字段：没传（undefined / null）保持原值，传空串就是清空。
+  const merchantId = data.merchant_id != null ? data.merchant_id : existing?.merchant_id || "";
   db.prepare(
     `INSERT INTO companies
-       (id, name, api_url, access_id, access_token, enabled, sort_order,
+       (id, name, api_url, access_id, access_token, merchant_id, enabled, sort_order,
         telegram_bot_token, telegram_chat_ids, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))
      ON CONFLICT(id) DO UPDATE SET
        name = excluded.name,
        api_url = excluded.api_url,
        access_id = excluded.access_id,
+       merchant_id = excluded.merchant_id,
        access_token = CASE WHEN excluded.access_token != '' THEN excluded.access_token ELSE companies.access_token END,
        enabled = excluded.enabled,
        sort_order = excluded.sort_order,
@@ -118,6 +125,7 @@ function upsertCompany(db, data) {
     String(data.api_url || "").trim(),
     String(data.access_id || "").trim(),
     String(token || "").trim(),
+    String(merchantId || "").trim(),
     enabled,
     sortOrder,
     String(tgToken || "").trim(),

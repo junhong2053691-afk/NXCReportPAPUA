@@ -23,6 +23,10 @@
   // 覆盖掉。输入框已加 autocomplete="new-password" 阻止填充，这里再按形状兜底。
   const ACCESS_TOKEN_RE = /^[0-9a-f]{64}$/i;
   const BAD_ACCESS_TOKEN_MSG = "Access Token 应为 64 位十六进制。可能是浏览器自动填入了登录密码——清空该框（留空即保持原 token 不变）。";
+  // 盘方文档：merchantId 是 Integer，可留空（留空就不发这个参数）。server/routes/companies.js 有同一条后端校验。
+  const MERCHANT_ID_RE = /^\d{1,20}$/;
+  const BAD_MERCHANT_ID_MSG = "Merchant ID 只能是数字（盘方给的商户 ID），不知道就留空";
+  const MERCHANT_ID_PLACEHOLDER = "盘方给的商户 ID，没有就留空";
   // 这几个框都不是登录表单，一律不让浏览器自动填充 / 记住。
   const NO_FILL = ' autocomplete="off" data-lpignore="true" data-1p-ignore';
   const NO_FILL_SECRET = ' autocomplete="new-password" data-lpignore="true" data-1p-ignore';
@@ -85,6 +89,9 @@
         '<div class="form-group"><label>Access ID</label><input data-f="access_id"' + NO_FILL + ' value="' +
         esc(co.access_id) +
         '"></div>' +
+        '<div class="form-group"><label>Merchant ID</label><input data-f="merchant_id" inputmode="numeric"' + NO_FILL + ' value="' +
+        esc(co.merchant_id) +
+        '" placeholder="' + MERCHANT_ID_PLACEHOLDER + '"></div>' +
         '<div class="form-group"><label>Access Token</label><input data-f="access_token" type="password"' + NO_FILL_SECRET + ' placeholder="' +
         (co.access_token_set ? "已保存 " + esc(co.access_token_masked) + "，留空则保持不变" : "必填") +
         '"></div>' +
@@ -138,6 +145,11 @@
         tone: "warning",
       });
       if (!ok) return;
+    }
+    if (body.merchant_id && !MERCHANT_ID_RE.test(body.merchant_id)) {
+      setMessage(hint, BAD_MERCHANT_ID_MSG, "error");
+      card.querySelector('[data-f="merchant_id"]')?.focus();
+      return;
     }
     if (body.access_token && TELEGRAM_TOKEN_RE.test(body.access_token)) {
       setMessage(hint, "Access Token 里填的是 Telegram Bot Token（形如 123456:AA...）。平台 Access Token 不含冒号——请检查是不是粘错了输入框。", "error");
@@ -193,6 +205,11 @@
       card.querySelector('[data-f="access_token"]')?.focus();
       return;
     }
+    if (body.merchant_id && !MERCHANT_ID_RE.test(body.merchant_id)) {
+      setMessage(card.querySelector(".company-hint"), BAD_MERCHANT_ID_MSG, "error");
+      card.querySelector('[data-f="merchant_id"]')?.focus();
+      return;
+    }
     if (!body.access_token) delete body.access_token;
     try {
       const msg = await testCreds(co.id, body);
@@ -222,7 +239,7 @@
   }
 
   document.getElementById("create-btn").onclick = () => {
-    ["new-id", "new-name", "new-api-url", "new-access-id", "new-access-token"].forEach((id) => {
+    ["new-id", "new-name", "new-api-url", "new-access-id", "new-merchant-id", "new-access-token"].forEach((id) => {
       document.getElementById(id).value = "";
     });
     document.getElementById("create-hint").textContent = "";
@@ -233,8 +250,14 @@
     const body = {
       api_url: document.getElementById("new-api-url").value.trim(),
       access_id: document.getElementById("new-access-id").value.trim(),
+      merchant_id: document.getElementById("new-merchant-id").value.trim(),
       access_token: document.getElementById("new-access-token").value.trim(),
     };
+    if (body.merchant_id && !MERCHANT_ID_RE.test(body.merchant_id)) {
+      setMessage(document.getElementById("create-hint"), BAD_MERCHANT_ID_MSG, "error");
+      document.getElementById("new-merchant-id")?.focus();
+      return;
+    }
     if (!body.api_url || !body.access_id || !body.access_token) {
       const hint = document.getElementById("create-hint");
       setMessage(hint, "请先填写完整 API 信息再测试", "error");
@@ -262,8 +285,14 @@
       name: document.getElementById("new-name").value.trim(),
       api_url: document.getElementById("new-api-url").value.trim(),
       access_id: document.getElementById("new-access-id").value.trim(),
+      merchant_id: document.getElementById("new-merchant-id").value.trim(),
       access_token: document.getElementById("new-access-token").value.trim(),
     };
+    if (body.merchant_id && !MERCHANT_ID_RE.test(body.merchant_id)) {
+      setMessage(document.getElementById("create-hint"), BAD_MERCHANT_ID_MSG, "error");
+      document.getElementById("new-merchant-id")?.focus();
+      return;
+    }
     if (!body.id || !ID_RE.test(body.id)) {
       setMessage(document.getElementById("create-hint"), "公司 ID 仅支持小写字母、数字、下划线和连字符（2-32位）", "error");
       document.getElementById("new-id")?.focus();

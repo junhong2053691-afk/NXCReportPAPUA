@@ -131,7 +131,8 @@ function openReadonly(file) {
 function loadCompanies(db, ids) {
   const rows = db
     .prepare(
-      "SELECT id, name, api_url, access_id, access_token, enabled FROM companies ORDER BY sort_order ASC, id ASC"
+      // SELECT *：merchant_id 是后加的列，没跑过迁移的老库没有它，列名写死会直接报错。
+      "SELECT * FROM companies ORDER BY sort_order ASC, id ASC"
     )
     .all();
   if (!ids.length) return rows;
@@ -278,6 +279,9 @@ function buildForm(row, moduleKind) {
   } else {
     form.append("module", TX_MODULE);
   }
+  // 与 services/platform.js 一致：公司填了 merchantId 才发。
+  const merchantId = String(row.merchant_id || "").trim();
+  if (merchantId) form.append("merchantId", merchantId);
   form.append("accessId", String(row.access_id || "").trim());
   form.append("accessToken", String(row.access_token || "").trim());
   form.append("pageIndex", "0");

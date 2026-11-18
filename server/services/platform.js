@@ -22,6 +22,8 @@ function buildFormData(companyId, module, extra = {}) {
   const p = platformCfg(companyId);
   const form = new FormData();
   form.append("module", module);
+  // 盘方文档把 merchantId 列为必填；公司没填就不发（原版不发也能用）。
+  if (p.merchantId) form.append("merchantId", p.merchantId);
   form.append("accessId", p.accessId);
   form.append("accessToken", p.accessToken);
   for (const [k, v] of Object.entries(extra)) {

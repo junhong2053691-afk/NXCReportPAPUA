@@ -30,6 +30,16 @@ const TELEGRAM_TOKEN_RE = /^\d{5,}:[A-Za-z0-9_-]{20,}$/;
 // 点保存就静默覆盖掉真 token。按形状拦：平台 token 只能是 64 位十六进制。
 // public/js/company-settings.js 有同一条前端校验。
 const ACCESS_TOKEN_RE = /^[0-9a-f]{64}$/i;
+// 盘方文档：merchantId 是 Integer。空串 = 不填（不发这个参数）。
+// public/js/company-settings.js 有同一条前端校验。
+const MERCHANT_ID_RE = /^\d{1,20}$/;
+
+function merchantIdProblem(body) {
+  if (body.merchant_id === undefined || body.merchant_id === null) return null;
+  const v = String(body.merchant_id).trim();
+  if (v && !MERCHANT_ID_RE.test(v)) return "Merchant ID 只能是数字（盘方给的商户 ID），不知道就留空";
+  return null;
+}
 
 function checkTokenSwap(body) {
   const access = String(body.access_token || "").trim();
@@ -55,8 +65,12 @@ async function testApiCredentials(creds) {
   }
   const urlProblem = apiUrlProblem(apiUrl);
   if (urlProblem) throw new Error(urlProblem);
+  const midProblem = merchantIdProblem(creds);
+  if (midProblem) throw new Error(midProblem);
+  const merchantId = String(creds.merchant_id || "").trim();
   const form = new FormData();
   form.append("module", "/transactions/getAllTransactions");
+  if (merchantId) form.append("merchantId", merchantId);
   form.append("accessId", accessId);
   form.append("accessToken", accessToken);
   form.append("type", "DEPOSIT");
@@ -99,9 +113,10 @@ function resolveCredentials(db, id, body) {
   const existing = id ? getCompany(db, id) : null;
   const api_url = String(body.api_url ?? existing?.api_url ?? "").trim();
   const access_id = String(body.access_id ?? existing?.access_id ?? "").trim();
+  const merchant_id = String(body.merchant_id ?? existing?.merchant_id ?? "").trim();
   let access_token = body.access_token != null && body.access_token !== "" ? String(body.access_token).trim() : "";
   if (!access_token) access_token = String(existing?.access_token || "").trim();
-  return { api_url, access_id, access_token };
+  return { api_url, access_id, access_token, merchant_id };
 }
 
 router.get("/", requireLogin, (req, res) => {
@@ -136,6 +151,8 @@ router.post("/", requireFullAdmin, (req, res) => {
   if (!name) return res.status(400).json({ error: "请填写显示名称" });
   const swap = checkTokenSwap(body);
   if (swap) return res.status(400).json({ error: swap });
+  const midProblem = merchantIdProblem(body);
+  if (midProblem) return res.status(400).json({ error: midProblem });
   const urlProblem = apiUrlProblem(body.api_url);
   if (urlProblem) return res.status(400).json({ error: urlProblem });
   const db = getDb();
@@ -146,6 +163,7 @@ router.post("/", requireFullAdmin, (req, res) => {
     api_url: String(body.api_url || "").trim(),
     access_id: String(body.access_id || "").trim(),
     access_token: String(body.access_token || "").trim(),
+    merchant_id: String(body.merchant_id || "").trim(),
     enabled: false,
   });
   res.status(201).json({ ok: true, company: rowToPublic(row) });
@@ -192,6 +210,8 @@ router.put("/:id", requireAdmin, requireCompanyParamAccess, (req, res) => {
   const body = req.body || {};
   const swap = checkTokenSwap(body);
   if (swap) return res.status(400).json({ error: swap });
+  const midProblem = merchantIdProblem(body);
+  if (midProblem) return res.status(400).json({ error: midProblem });
   const credentialProblem = credentialChangeProblem(existing, body);
   if (credentialProblem) return res.status(400).json({ error: credentialProblem });
   const creds = resolveCredentials(db, id, body);
@@ -211,6 +231,7 @@ router.put("/:id", requireAdmin, requireCompanyParamAccess, (req, res) => {
     api_url: body.api_url,
     access_id: body.access_id,
     access_token: body.access_token,
+    merchant_id: body.merchant_id,
     enabled: body.enabled,
     sort_order: body.sort_order,
     telegram_bot_token: body.telegram_bot_token,

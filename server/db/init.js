@@ -193,6 +193,13 @@ function migrate(database) {
   } catch (e) {
     console.warn("[db] companies telegram columns:", e.message);
   }
+  // 盘方 Wallet External API 文档把 merchantId 列为必填（原版不传也能用）。存成文本：
+  // 只是原样转发给盘方的数字 ID，空串 = 不发这个参数。
+  try {
+    ensureColumn(database, "companies", "merchant_id", "TEXT NOT NULL DEFAULT ''");
+  } catch (e) {
+    console.warn("[db] companies merchant_id column:", e.message);
+  }
   ensureIndex(database, "idx_customers_company_id", "CREATE INDEX idx_customers_company_id ON customers(company_id)");
   ensureIndex(
     database,

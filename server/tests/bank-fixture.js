@@ -92,6 +92,7 @@ function bankDatabase() {
       api_url TEXT NOT NULL DEFAULT '',
       access_id TEXT NOT NULL DEFAULT '',
       access_token TEXT NOT NULL DEFAULT '',
+      merchant_id TEXT NOT NULL DEFAULT '',
       enabled INTEGER NOT NULL DEFAULT 0,
       sort_order INTEGER NOT NULL DEFAULT 0,
       last_sync_at TEXT,

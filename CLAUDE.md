@@ -21,6 +21,13 @@
 >   银行资料、Copy info（改为五行）、申诉 CSV 都不再出现 PayID；`bank_accounts.payid` 列保留不删，接口仍接受。
 >   BSB 保留（BSP 的分行号也叫 BSB）。充值渠道分类（`lib/depositChannels.js` 与 `transactions.js` 两处同一份名单）
 >   认 BSP / WESTPAC / WBC / WPAC / ANZ / KINA，「Bank South Pacific」归到 BSP。账号位数不做校验（BSP 10 位，其他行不一）。
+> - **盘方 API 文档** https://bapidoc.k3o58k.com/（Wallet External API）。地址 = `https://<API 域名>/api/v1/index.php`，
+>   凭证在 Wallet Backoffice → Manage API 生成并加 IP 白名单。文档把 **`merchantId` 列为必填**：存在
+>   `companies.merchant_id`（2026-11-18 加，「公司 / API」页可填，只能是数字、可留空），留空就不发——原版不发也能用。
+>   `services/platform.js`、测试连接、`scripts/check-api-access.js` 三处都是「填了才发」。测试 `merchant-id.test.js`。
+>   文档另有：`getAllTransactions` 的 `status` 参数（外部 API **默认只回 `COMPLETED`**，传 `PENDING` 才拿得到待审单）、
+>   `/transactions/update`（把 DEPOSIT / WITHDRAW 标成 `COMPLETED` / `REJECTED`，已处理的不能再改，充值 COMPLETED 会给会员钱包加钱）。
+>   这两个**还没接**。
 > - 下文提到的生产机、`deploy/`、`DEPLOY.md`、`config.prod.json` 都是**原版 NXC Report 的**。
 >   PAPUA 上线前另定服务器与路径，**别照着把 PAPUA 部署到原版那台机器**（`/opt/trader-dashboard`、
 >   `/var/lib/trader-dashboard`、R2 桶名都会撞）。
