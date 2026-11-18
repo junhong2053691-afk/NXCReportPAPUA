@@ -73,7 +73,7 @@ function escAudit(value) {
 function sydneyDateKey(date) {
   // en-CA gives an ISO YYYY-MM-DD key for API params, not a display language.
   // Do NOT route this through dateLocale().
-  return date.toLocaleDateString("en-CA", { timeZone: "Australia/Sydney" });
+  return date.toLocaleDateString("en-CA", { timeZone: dashTimezone() });
 }
 
 function defaultDates() {
@@ -90,8 +90,8 @@ function formatAuditTime(value) {
     : String(value).replace(" ", "T") + "Z";
   const date = new Date(normalized);
   if (Number.isNaN(date.getTime())) return String(value);
-  return date.toLocaleString("en-AU", {
-    timeZone: "Australia/Sydney",
+  return date.toLocaleString("en-GB", {
+    timeZone: dashTimezone(),
     year: "numeric",
     month: "2-digit",
     day: "2-digit",

@@ -1,6 +1,7 @@
 // 封禁户银行申诉 CSV——纯函数（数据来自 GET /api/banks/:id/appeal-deposits，见 server/lib/appealExport.js）。
 //
-// 抬头：户口、户名、BSB、账号、PayID、期间、笔数、合计；空一行；明细按时间正序。
+// 抬头：户口、户名、BSB、账号、期间、笔数、合计；空一行；明细按时间正序。
+// （PAPUA 去掉了原版的 PayID 一行：PNG 没有 PayID。）
 // 字段名用英文（交给银行看）。文本单元格以 = + - @ 开头时前面加单引号，防止 Excel 把客户姓名
 // 当公式执行；金额是我们自己格式化的数字，不加。
 function appealCsvCell(value, opts) {
@@ -22,7 +23,6 @@ function buildAppealCsv(bank, rows, opts) {
     ["Account name", b.account_name || ""],
     ["BSB", b.bsb || ""],
     ["Account number", b.account_number || ""],
-    ["PayID", b.payid || ""],
     ["Period", period],
     ["Deposits", String(list.length)],
     ["Total", (cents / 100).toFixed(2)],

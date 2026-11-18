@@ -211,7 +211,8 @@ test("交易记录流水表最新一条在最上面，序号最新的最大", ()
   assert.match(list, /ORDER BY l\.entry_time ASC, l\.id ASC/);
 });
 
-test("Copy info 固定六行：BANK BRANCH / NAME / BSB / ACCOUNT / PAYID / REMARK，没填的留空", () => {
+// PAPUA：PNG 没有 PayID，Copy info 从原版六行改为五行；库里有 payid 也不复制出去。
+test("Copy info 固定五行：BANK BRANCH / NAME / BSB / ACCOUNT / REMARK，没填的留空，不带 PAYID", () => {
   const common = read("public", "js", "bank-common.js");
   const pick = (name) => {
     const m = common.match(new RegExp(`function ${name}\\([^)]*\\) \\{[\\s\\S]*?\\n  \\}`));
@@ -220,12 +221,12 @@ test("Copy info 固定六行：BANK BRANCH / NAME / BSB / ACCOUNT / PAYID / REMA
   };
   const bankCopyText = new Function(`${pick("bankBranchOf")}\n${pick("bankCopyText")}\nreturn bankCopyText;`)();
   assert.equal(
-    bankCopyText({ bank_branch: " CBA Sydney ", account_name: "Amy Lee", bsb: "062-000", account_number: "1234 5678", payid: "amy@pay.id", note: "主收款" }),
-    "BANK BRANCH : CBA Sydney\nNAME : Amy Lee\nBSB : 062-000\nACCOUNT : 1234 5678\nPAYID : amy@pay.id\nREMARK : 主收款"
+    bankCopyText({ bank_branch: " BSP Boroko ", account_name: "Amy Lee", bsb: "088-950", account_number: "1001234567", payid: "amy@pay.id", note: "主收款" }),
+    "BANK BRANCH : BSP Boroko\nNAME : Amy Lee\nBSB : 088-950\nACCOUNT : 1001234567\nREMARK : 主收款"
   );
   assert.equal(
-    bankCopyText({ bank_branch: "NAB", bsb: "083-111" }),
-    "BANK BRANCH : NAB\nNAME :\nBSB : 083-111\nACCOUNT :\nPAYID :\nREMARK :"
+    bankCopyText({ bank_branch: "Kina Bank", bsb: "083-111" }),
+    "BANK BRANCH : Kina Bank\nNAME :\nBSB : 083-111\nACCOUNT :\nREMARK :"
   );
-  assert.equal(bankCopyText(null).split("\n").length, 6);
+  assert.equal(bankCopyText(null).split("\n").length, 5);
 });

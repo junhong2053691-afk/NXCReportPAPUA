@@ -11,25 +11,11 @@ function loadCfg() {
 
 function platformCfg(companyId) {
   if (!companyId) throw new Error("companyId required for API call");
+  // 凭证只认 companies 表（「公司 / API」页）。原版对 aussiex6 有一条读 config.json
+  // platform 的兜底，PAPUA 没有这家公司，已删。
   const fromDb = getCompanyCredentials(getDb(), companyId);
   if (fromDb) return fromDb;
-  const c = loadConfigFallback(companyId);
-  if (c) return c;
   throw new Error("API not configured for company: " + companyId);
-}
-
-function loadConfigFallback(companyId) {
-  const c = loadCfg().platform || {};
-  if (companyId === "aussiex6" && c.apiUrl && (c.accessToken || c.apiKey)) {
-    return {
-      id: "aussiex6",
-      name: "AussieX6",
-      apiUrl: c.apiUrl,
-      accessId: String(c.accessId ?? c.merchantId ?? ""),
-      accessToken: String(c.accessToken ?? c.apiKey ?? ""),
-    };
-  }
-  return null;
 }
 
 function buildFormData(companyId, module, extra = {}) {

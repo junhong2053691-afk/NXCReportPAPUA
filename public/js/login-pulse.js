@@ -138,7 +138,7 @@
   function labelTag(t) {
     if (!t.status) {
       t.status = pick(t.inbound ? IN_STATUS : OUT_STATUS);
-      t.amount = (t.inbound ? "+$" : "−$") + masked();
+      t.amount = (t.inbound ? "+K" : "−K") + masked(); // PAPUA：基那 PGK（纯装饰，金额是打码的）
     }
     ctx.font = "600 10px " + FONT_FAMILY;
     t.w1 = ctx.measureText(t.status).width;

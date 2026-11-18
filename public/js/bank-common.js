@@ -208,16 +208,17 @@
     return "ok";
   }
 
-  // 银行资料（BSB / ACCOUNT / PAYID）的展示与复制。支付渠道页用（交易页的渠道列表 2026-11-10 起不再显示）。
+  // 银行资料（BSB / ACCOUNT）的展示与复制。支付渠道页用（交易页的渠道列表 2026-11-10 起不再显示）。
+  // PAPUA：PNG 没有 PayID，页面上不再显示 / 复制它（库里的 payid 列保留，不删数据）。BSB 保留——BSP 等
+  // PNG 银行的分行号也叫 BSB。
   function bankInfoFields(b) {
     return [
       ["BSB", b?.bsb],
       ["ACCOUNT", b?.account_number],
-      ["PAYID", b?.payid],
     ].filter(([, value]) => String(value ?? "").trim());
   }
-  // Copy info 固定六行（2026-11-13 用户要求）：没填的保留标签、值留空，顺序永远一样，方便直接贴给对方。
-  // 页面上那块展示仍只列有值的 BSB / ACCOUNT / PAYID（bankInfoFields）。
+  // Copy info 固定五行（原版六行，2026-11-13；PAPUA 去掉 PAYID）：没填的保留标签、值留空，顺序永远一样，方便直接贴给对方。
+  // 页面上那块展示仍只列有值的 BSB / ACCOUNT（bankInfoFields）。
   function bankCopyText(b) {
     const text = (v) => String(v ?? "").trim();
     return [
@@ -225,7 +226,6 @@
       ["NAME", b?.account_name],
       ["BSB", b?.bsb],
       ["ACCOUNT", b?.account_number],
-      ["PAYID", b?.payid],
       ["REMARK", b?.note],
     ].map(([label, value]) => `${label} : ${text(value)}`.trimEnd()).join("\n");
   }

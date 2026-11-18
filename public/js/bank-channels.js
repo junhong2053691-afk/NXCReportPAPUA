@@ -184,7 +184,6 @@
     document.getElementById("f-name").value = row?.account_name || "";
     document.getElementById("f-bsb").value = row?.bsb || "";
     document.getElementById("f-account").value = row?.account_number || "";
-    document.getElementById("f-payid").value = row?.payid || "";
     document.getElementById("f-note").value = row?.note || "";
     // 0 表示未启用，显示为空而不是 "0"，和 placeholder「留空 = 不启用」对齐。
     const threshold = Number(row?.alert_threshold || 0);
@@ -214,9 +213,9 @@
     const bank_branch = document.getElementById("f-bankbranch").value.trim();
     const account_name = document.getElementById("f-name").value.trim();
     const account_number = document.getElementById("f-account").value.trim();
-    const payid = document.getElementById("f-payid").value.trim();
-    if (!bank_branch && !account_name && !account_number && !payid) {
-      document.getElementById("bank-modal-err").textContent = "请至少填写 BankBranch、NAME、ACCOUNT 或 PAYID 其中一项";
+    // PAPUA：表单没有 PAYID 栏（PNG 没有 PayID）。不往 body 里放 payid，编辑老户口时库里的值原样保留。
+    if (!bank_branch && !account_name && !account_number) {
+      document.getElementById("bank-modal-err").textContent = "请至少填写 BankBranch、NAME 或 ACCOUNT 其中一项";
       return;
     }
     const thresholdRaw = document.getElementById("f-alert-threshold").value.replace(/,/g, "").trim();
@@ -227,7 +226,7 @@
     const body = {
       bank_branch, account_name,
       bsb: document.getElementById("f-bsb").value.trim(),
-      account_number, payid,
+      account_number,
       note: document.getElementById("f-note").value.trim(),
       account_kind: document.getElementById("f-kind").value,
       reset_daily_balance: document.getElementById("f-reset-daily").checked ? 1 : 0,
@@ -370,7 +369,6 @@
         ${bkdInfoPair("户名", b.account_name)}
         ${bkdInfoPair("BSB", b.bsb, true)}
         ${bkdInfoPair("账号 ACC", b.account_number, true)}
-        ${bkdInfoPair("PayID", b.payid)}
         ${bkdInfoPair("余额", fmt(bankDisplayBalance(b)))}
         ${bkdInfoPair("备注", b.note)}
         <div class="bkd-pair"><span class="bkd-pair-label">状态</span><span class="bkd-pair-val">${

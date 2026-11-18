@@ -7,10 +7,20 @@
 >   `git fetch upstream` + `git cherry-pick`。
 > - **本地端口 `3001`**（原版占 3000，两边可以同时开）。`.claude/launch.json` 里的名字是 `nxc-papua`。
 > - **库是全新的空库**，不含原版客户与流水；`config.json` 的 `platform` 凭证已清空。
->   但 `server/lib/companies.js` 的 `PRESETS` 仍是原版 4 家（AussieX6 / Rolex66 / EzSpin68 / Pokies7Bet），
->   每次启动 `seedCompaniesFromConfig` 都会把它们补回来（空凭证、不会同步）——**删了也会回来**，
->   PAPUA 的公司定下来后要改 `PRESETS`。
-> - **时区 / 币种仍是 `Australia/Sydney` / AUD**，按 PAPUA 实际情况再改。
+> - **澳洲的东西已清掉（2026-11-18）**：`PRESETS` 为空（不再预置 / 补回 4 家澳洲公司），库里那 4 家空壳已删；
+>   `C_STATUS_DEFAULTS`（`bankApply.js` / `bankReport.js`）为空，新公司不再预置 EZ68 / PK7 / RX66 / AuX6 / LH；
+>   `platform.js` 对 aussiex6 读 `config.json` 凭证的兜底已删。公司一律在「公司 / API」页新建。
+>   一家公司都没有时 `defaultCompanyId` 返回空串（接口回「请先选择公司」）。
+> - **时区 / 币种 = `Pacific/Port_Moresby` / PGK**（巴布亚新几内亚）。实例 locale 存在 `app_settings`，
+>   新库首次启动从 `config.json` 的 `timezone` + `currency` 播种（原版只播种时区）。
+>   代码里的 `DEFAULT_TZ` / `DEFAULT_CURRENCY` 仍是 Sydney / AUD——只是读不到设置时的兜底，测试按它写，刻意没改。
+>   `todaySydney()` / `formatSydneyDateTime` 等函数名是历史名字，实际跟随实例时区。
+>   前端时区 / 币种符号由 `server/index.js` 发页面时注入 `<meta name="dash-timezone">` / `dash-currency-symbol`，
+>   页面脚本用 `app.js` 的 `dashTimezone()` / `dashCurrencySymbol()`，**别再写死 `Australia/Sydney` 或 `"$"`**。
+> - **银行按 PNG（2026-11-18）**：BSP / Westpac PNG / ANZ PNG / Kina Bank。PNG 没有 PayID——渠道表单、
+>   银行资料、Copy info（改为五行）、申诉 CSV 都不再出现 PayID；`bank_accounts.payid` 列保留不删，接口仍接受。
+>   BSB 保留（BSP 的分行号也叫 BSB）。充值渠道分类（`lib/depositChannels.js` 与 `transactions.js` 两处同一份名单）
+>   认 BSP / WESTPAC / WBC / WPAC / ANZ / KINA，「Bank South Pacific」归到 BSP。账号位数不做校验（BSP 10 位，其他行不一）。
 > - 下文提到的生产机、`deploy/`、`DEPLOY.md`、`config.prod.json` 都是**原版 NXC Report 的**。
 >   PAPUA 上线前另定服务器与路径，**别照着把 PAPUA 部署到原版那台机器**（`/opt/trader-dashboard`、
 >   `/var/lib/trader-dashboard`、R2 桶名都会撞）。

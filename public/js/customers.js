@@ -29,10 +29,10 @@ const SEGMENT_HINTS = {
 function fmtWinLoss(n) {
   if (n == null || n === "") return "-";
   const v = Number(n);
-  const text = "$" + Math.abs(v).toFixed(2);
+  const text = dashCurrencySymbol() + Math.abs(v).toFixed(2);
   if (v > 0) return '<span class="positive">+' + text + "</span>";
   if (v < 0) return '<span class="negative">-' + text + "</span>";
-  return "$0.00";
+  return dashCurrencySymbol() + "0.00";
 }
 
 function renderPager(total, page, limit) {

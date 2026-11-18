@@ -646,11 +646,17 @@ function bootstrapLocale(database) {
     // 改动之前是个全项目零读取的死配置。
     const existing = database.prepare("SELECT 1 FROM app_settings WHERE key = ?").get(LOCALE_KEY);
     if (!existing) {
-      let tz = "";
+      let cfg = {};
       try {
-        tz = String(require("../lib/readConfig").readConfig().timezone || "").trim();
+        cfg = require("../lib/readConfig").readConfig() || {};
       } catch (_) {}
-      if (tz) saveLocaleSettings(database, { timezone: tz }, "bootstrap");
+      // PAPUA：币种也从 config.json 播种（原版只播种时区，币种靠后台再改）。
+      const seed = {};
+      const tz = String(cfg.timezone || "").trim();
+      const currency = String(cfg.currency || "").trim();
+      if (tz) seed.timezone = tz;
+      if (currency) seed.currency = currency;
+      if (Object.keys(seed).length) saveLocaleSettings(database, seed, "bootstrap");
     }
   } catch (e) {
     // 播种失败不该让进程起不来：下面的 getLocaleSettings 会退回默认值。

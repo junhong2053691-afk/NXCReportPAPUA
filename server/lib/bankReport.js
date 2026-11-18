@@ -44,7 +44,8 @@ const TOTAL_OUTFLOW_STATUSES = new Set([
   "test out",
 ]);
 
-const C_STATUS_DEFAULTS = ["EZ68", "PK7", "RX66", "AuX6", "LH"];
+// 与 bankApply.C_STATUS_DEFAULTS 同步：PAPUA 不预置往来方（原版是 4 家澳洲公司简称 + LH）。
+const C_STATUS_DEFAULTS = [];
 
 function normalizeStatus(status) {
   return String(status || "").trim().toLowerCase();

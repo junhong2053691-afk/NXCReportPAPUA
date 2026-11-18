@@ -69,7 +69,8 @@ test("一个 C STATUS 选项都没有时，列回退到与日报相同的默认�
   const report = computeCompanyExpenses(db, "alpha", NOV);
   const daily = computeBankDailyReport(db, "alpha", { date: "2026-11-03" });
   assert.deepEqual(report.columns, daily.companyRows.map((r) => r.name));
-  assert.deepEqual(report.columns, ["EZ68", "PK7", "RX66", "AuX6", "LH", "ZZ9"]);
+  // PAPUA 不预置往来方（C_STATUS_DEFAULTS 为空），只剩流水里出现过的名字。
+  assert.deepEqual(report.columns, ["ZZ9"]);
 });
 
 test("列完全照本公司的 C STATUS 选项：整月为 0、指向本公司自己的选项都照样显示；别家的选项不进来", () => {

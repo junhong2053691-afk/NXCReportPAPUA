@@ -24,13 +24,9 @@ const {
 } = require("./auditLog");
 
 const ACCOUNT_KINDS = ["payment_gateway", "ghost", "nominee"];
-const C_STATUS_DEFAULTS = [
-  { name: "EZ68", target: "ezspin68" },
-  { name: "PK7", target: "pokies7bet" },
-  { name: "RX66", target: "rolex66" },
-  { name: "AuX6", target: "aussiex6" },
-  { name: "LH", target: "" },
-];
+// 新公司默认的 C STATUS 选项。原版是 4 家澳洲公司的简称（EZ68 / PK7 / RX66 / AuX6）+ LH，
+// PAPUA 不预置：往来方由员工在 C STATUS 设置里自己加，或第一次「调钱」时自动存成选项。
+const C_STATUS_DEFAULTS = [];
 
 const IN_STATUSES = new Set(["deposit", "cash in", "new", "bank transfer", "unclaim", "redeposit", "amopay", "test in"]);
 const OUT_STATUSES = new Set(["withdraw", "wrong", "cash out", "give back", "expenses", "exchange", "bank trf", "test out"]);

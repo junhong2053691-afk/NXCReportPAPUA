@@ -50,14 +50,13 @@ function methodDisplay(row) {
 
 function channelDisplay(row) {
   if (row.type !== "DEPOSIT") return "-";
-  const payid = String(row.payid || "").trim();
+  // PNG 四家银行，与 server/lib/depositChannels.js 的 CHANNEL_LABELS 同一份名单。
   const bank = String(row.bank_name || "").trim();
-  if (payid) return "PayID";
   if (!bank) return "-";
   const upper = bank.toUpperCase();
-  if (upper.startsWith("PAYID")) return "PayID";
-  const code = bank.split(/[\s(]/)[0].toUpperCase();
-  const labels = { PAYID: "PayID", AMPBL: "AMP", PIG: "PIG", PIC: "PIC", CBA: "CBA", WBC: "Westpac", ANZ: "ANZ", NAB: "NAB" };
+  if (upper.startsWith("BANK SOUTH PACIFIC")) return "BSP";
+  const code = bank.split(/[\s(-]/)[0].toUpperCase();
+  const labels = { BSP: "BSP", WESTPAC: "Westpac", WBC: "Westpac", WPAC: "Westpac", ANZ: "ANZ", KINA: "Kina Bank" };
   return labels[code] || code;
 }
 

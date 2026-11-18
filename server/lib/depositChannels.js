@@ -1,23 +1,24 @@
 const { testNameExclude } = require("./winLoss");
 
+// PAPUA（巴布亚新几内亚）的四家银行：BSP、Westpac PNG、ANZ PNG、Kina Bank。
+// 原版这里是澳洲的 PayID / CBA / Westpac / ANZ / NAB / AMP。PNG 没有 PayID，平台单上的 payid 不再参与分类。
+// 渠道码 = 银行名第一个词大写；全称（Bank South Pacific）先归到简称。认不出的原样显示。
+// 与 public/js/transactions.js 的 channelDisplay 同一份名单，改一处要改两处。
 const CHANNEL_LABELS = {
-  PAYID: "PayID",
-  AMPBL: "AMP",
-  PIG: "PIG",
-  CBA: "CBA",
+  BSP: "BSP",
+  WESTPAC: "Westpac",
   WBC: "Westpac",
+  WPAC: "Westpac",
   ANZ: "ANZ",
-  NAB: "NAB",
+  KINA: "Kina Bank",
 };
 
 function channelCode(row) {
-  const payid = String(row.payid || "").trim();
   const bank = String(row.bank_name || "").trim();
-  if (payid) return "PAYID";
   if (!bank) return "OTHER";
   const upper = bank.toUpperCase();
-  if (upper.startsWith("PAYID")) return "PAYID";
-  const code = bank.split(/[\s(]/)[0].toUpperCase();
+  if (upper.startsWith("BANK SOUTH PACIFIC")) return "BSP";
+  const code = bank.split(/[\s(-]/)[0].toUpperCase();
   return code || "OTHER";
 }
 

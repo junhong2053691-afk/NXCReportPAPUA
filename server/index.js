@@ -219,7 +219,7 @@ function pageLayout(title, active, body, script) {
 
 // 交易页（/bank-ledger.html）与交易记录页（/bank-transactions.html）共用同一份 bank-ledger.js，
 // 按 .bkv2 的 data-view 分流（2026-11-10 拆页）。两页的版本号必须一起换。
-const BANK_LEDGER_SCRIPTS = ["/js/ledger-bank-pick.js?v=20261106drill3", "/js/operation-target.js?v=20261106drill1", "/js/render-gate.js?v=20261106drill1", "/js/pending-filter.js?v=20261106drill1", "/js/display-format.js?v=20261106drill2", "/js/cstatus-sheet.js?v=20261113dd4", "/js/bank-common.js?v=20261113copy6", "/js/split-allocation.js?v=20261113split2", "/js/bank-ledger.js?v=20261114tsdate1"];
+const BANK_LEDGER_SCRIPTS = ["/js/ledger-bank-pick.js?v=20261106drill3", "/js/operation-target.js?v=20261106drill1", "/js/render-gate.js?v=20261106drill1", "/js/pending-filter.js?v=20261106drill1", "/js/display-format.js?v=20261118papua1", "/js/cstatus-sheet.js?v=20261113dd4", "/js/bank-common.js?v=20261118papua2", "/js/split-allocation.js?v=20261113split2", "/js/bank-ledger.js?v=20261118papua1"];
 
 const pageRoutes = {
   "/": pageLayout(
@@ -297,7 +297,7 @@ const pageRoutes = {
   <div id="today-lb-empty" class="empty-state" hidden>\u4eca\u65e5\u6682\u65e0\u5145\u503c\u5ba2\u6237</div>
   <div id="today-lb-pager" class="pager"></div>
 </section>`,
-    "/js/home.js?v=20261109uitype1"
+    "/js/home.js?v=20261118papua1"
   ),
   "/daily-archive.html": pageLayout(
     "\u5386\u53f2\u65e5\u62a5",
@@ -309,7 +309,7 @@ const pageRoutes = {
     "\u5b9e\u65f6\u4ea4\u6613",
     "transactions",
     '<div class="page-toolbar"><h1>\u5b9e\u65f6\u4ea4\u6613</h1><div id="tx-summary" class="panel-note"></div></div><div class="segment-tabs" id="type-tabs"><button type="button" class="seg-btn active" data-type="">\u5168\u90e8</button><button type="button" class="seg-btn" data-type="DEPOSIT">\u5145\u503c</button><button type="button" class="seg-btn" data-type="WITHDRAW">\u63d0\u73b0</button><button type="button" class="seg-btn" data-type="REDEPOSIT">Redeposit</button><button type="button" class="seg-btn" data-type="BONUS">Bonus</button><button type="button" class="seg-btn" data-type="MANUAL">Manual</button><button type="button" class="seg-btn" data-type="COMMISSION">Commission</button></div><div class="filters control-strip"><input id="q" placeholder="\u59d3\u540d/\u624b\u673a/\u4ea4\u6613\u53f7"><input type="date" id="date"><button class="btn btn-primary btn-sm" id="search-btn">\u641c\u7d22</button></div><div id="dep-channels" class="data-panel deposit-channel-panel" hidden></div><div class="table-wrap data-surface"><table data-m="title:4 meta:2,1 metric:6"><thead><tr><th>\u65f6\u95f4</th><th>\u7c7b\u578b</th><th>\u91cd\u65b0\u5145\u503c</th><th>\u59d3\u540d</th><th>\u624b\u673a</th><th>\u91d1\u989d</th><th>\u8fdb\u94b1\u65b9\u5f0f</th><th>\u6e20\u9053</th><th>\u72b6\u6001</th><th>\u4ea4\u6613\u53f7</th></tr></thead><tbody id="rows"></tbody></table></div><div class="pager" id="pager"></div>',
-    "/js/transactions.js?v=20260731bankfix3"
+    "/js/transactions.js?v=20261118papua2"
   ),
   "/deposit-leaderboard.html": pageLayout(
     "\u5145\u503c\u699c",
@@ -345,7 +345,7 @@ const pageRoutes = {
     "\u987e\u5ba2\u5217\u8868",
     "customers",
     '<div class="page-toolbar"><h1>\u987e\u5ba2\u5217\u8868</h1><div id="cust-summary" class="panel-note"></div></div><div class="segment-tabs" id="segment-tabs"><button type="button" class="seg-btn active" data-segment="all">\u6240\u6709\u987e\u5ba2</button><button type="button" class="seg-btn" data-segment="dep_today">\u4eca\u65e5\u6709\u5145\u503c</button><button type="button" class="seg-btn" data-segment="never_deposited">\u6ca1\u5145\u503c\u8fc7</button><button type="button" class="seg-btn" data-segment="active_depositor">\u8fdb\u8fc7\u94b1\u00b72\u5929\u5185\u5728\u7ebf</button><button type="button" class="seg-btn" data-segment="offline_3_7">\u8fdb\u8fc7\u94b1\u00b73\u20137\u5929\u672a\u4e0a\u7ebf</button><button type="button" class="seg-btn" data-segment="offline_7plus">\u8fdb\u8fc7\u94b1\u00b7\u8d857\u5929\u672a\u4e0a\u7ebf</button></div><div class="filters control-strip"><input id="q" placeholder="\u624b\u673a/\u59d3\u540d/\u63a8\u8350\u4eba"><button class="btn btn-primary btn-sm" id="search-btn">\u641c\u7d22</button><button class="btn btn-outline btn-sm" id="export-btn">\u5bfc\u51fa\u7535\u8bdd</button></div><div class="modal-overlay" id="export-modal"><div class="modal export-modal"><h2>\u5bfc\u51fa\u7535\u8bdd\u53f7\u7801</h2><p class="modal-note">\u9ed8\u8ba4\u5bfc\u51fa\u6240\u6709\u987e\u5ba2\uff0c\u53ef\u52fe\u9009\u4ee5\u4e0b\u5206\u7ec4\u5408\u5e76\u53bb\u91cd</p><div class="form-group"><label>\u6587\u4ef6\u683c\u5f0f</label><select id="export-format"><option value="csv">CSV</option><option value="txt">TXT\uff08\u6bcf\u884c\u4e00\u4e2a\u53f7\u7801\uff09</option><option value="googlesheet">Google Sheets\uff08CSV \u5bfc\u5165\uff09</option></select></div><div class="form-group"><label>\u987e\u5ba2\u5206\u7ec4</label><div class="export-segments"><label class="export-check"><input type="checkbox" id="exp-all" checked> \u6240\u6709\u987e\u5ba2</label><label class="export-check"><input type="checkbox" data-segment="never_deposited"> \u6ca1\u5145\u503c\u8fc7</label><label class="export-check"><input type="checkbox" data-segment="active_depositor"> \u8fdb\u8fc7\u94b1\u00b72\u5929\u5185\u5728\u7ebf</label><label class="export-check"><input type="checkbox" data-segment="offline_3_7"> \u8fdb\u8fc7\u94b1\u00b73\u20137\u5929\u672a\u4e0a\u7ebf</label><label class="export-check"><input type="checkbox" data-segment="offline_7plus"> \u8fdb\u8fc7\u94b1\u00b7\u8d857\u5929\u672a\u4e0a\u7ebf</label></div></div><div id="export-hint" class="modal-hint"></div><div class="actions"><button class="btn btn-outline btn-sm" id="export-cancel">\u53d6\u6d88</button><button class="btn btn-primary btn-sm" id="export-confirm">\u4e0b\u8f7d</button></div></div></div><div class="table-wrap data-surface"><table class="extra-table cust-table" data-m="title:1 meta:2 metric:6,14"><thead><tr><th rowspan="2">\u59d3\u540d</th><th rowspan="2">\u624b\u673a</th><th rowspan="2">\u6700\u540e\u5145\u503c</th><th rowspan="2">\u6700\u540e\u4e0a\u7ebf</th><th rowspan="2">\u5145\u503c\u6b21\u6570</th><th rowspan="2">\u5145\u503c\u603b\u989d</th><th rowspan="2">\u63d0\u6b3e\u603b\u989d</th><th colspan="2" class="th-group th-bonus">Bonus</th><th colspan="2" class="th-group th-manual">Manual</th><th colspan="2" class="th-group th-commission">Commission</th><th rowspan="2">\u516c\u53f8\u8f93\u8d62</th><th rowspan="2">\u63a8\u8350\u4eba</th></tr><tr><th class="th-sub">\u7b14\u6570</th><th class="th-sub">\u603b\u989d</th><th class="th-sub">\u7b14\u6570</th><th class="th-sub">\u603b\u989d</th><th class="th-sub">\u7b14\u6570</th><th class="th-sub">\u603b\u989d</th></tr></thead><tbody id="rows"></tbody></table></div><div class="pager" id="pager"></div>',
-    "/js/customers.js?v=20261113tab1"
+    "/js/customers.js?v=20261118papua1"
   ),
   "/company-settings.html": pageLayout(
     "\u516c\u53f8/API \u8bbe\u7f6e",
@@ -610,7 +610,7 @@ const pageRoutes = {
 <div class="form-group"><label>NAME</label><input id="f-name"></div>
 <div class="form-group"><label>BSB</label><input id="f-bsb" maxlength="10"></div>
 <div class="form-group"><label>ACCOUNT</label><input id="f-account"></div>
-<div class="form-group"><label>PAYID</label><input id="f-payid"></div>
+
 <div class="form-group"><label>REMARK</label><input id="f-note"></div>
 <div class="form-group"><label>\u4f59\u989d\u4e0a\u9650\u62a5\u8b66</label><input id="f-alert-threshold" inputmode="decimal" autocomplete="off" placeholder="\u7559\u7a7a = \u4e0d\u542f\u7528"><small class="form-hint">\u4f59\u989d\u8fbe\u5230\u8be5\u91d1\u989d\u65f6\u63a8\u9001 Telegram\u3002\u8dcc\u56de\u9608\u503c\u4e0b\u4f1a\u81ea\u52a8\u590d\u4f4d\uff0c\u4e0b\u6b21\u518d\u8fbe\u5230\u4f1a\u91cd\u65b0\u63d0\u9192\u3002</small></div>
 <label class="form-check"><input type="checkbox" id="f-reset-daily"><span>\u6bcf\u5929\u5f52\u96f6\u5206\u5f00\u7b97</span></label>
@@ -641,7 +641,7 @@ const pageRoutes = {
 <p id="adjust-err" class="form-error" role="alert" aria-live="polite"></p>
 <div class="actions"><button class="btn btn-outline btn-sm" id="adjust-cancel" type="button">取消</button><button class="btn btn-success btn-sm" id="adjust-submit" type="button">确认校正</button></div>
 </div></div>`,
-    ["/js/ledger-bank-pick.js?v=20261106drill3", "/js/operation-target.js?v=20261106drill1", "/js/render-gate.js?v=20261106drill1", "/js/display-format.js?v=20261106drill2", "/js/appeal-csv.js?v=20261106drill1", "/js/cstatus-sheet.js?v=20261113dd4", "/js/bank-common.js?v=20261113copy6", "/js/bank-channels.js?v=20261113adjust1"]
+    ["/js/ledger-bank-pick.js?v=20261106drill3", "/js/operation-target.js?v=20261106drill1", "/js/render-gate.js?v=20261106drill1", "/js/display-format.js?v=20261118papua1", "/js/appeal-csv.js?v=20261118papua2", "/js/cstatus-sheet.js?v=20261113dd4", "/js/bank-common.js?v=20261118papua2", "/js/bank-channels.js?v=20261118papua2"]
   ),
   "/audit-history.html": pageLayout(
     "\u64cd\u4f5c\u5386\u53f2",
@@ -675,7 +675,7 @@ const pageRoutes = {
 <div class="audit-drawer-body" id="audit-drawer-body"></div>
 </aside>
 </div>`,
-    "/js/audit-history.js?v=20261113split1"
+    "/js/audit-history.js?v=20261118papua1"
   ),
   "/admin-users.html": pageLayout(
     "\u8d26\u53f7\u7ba1\u7406",
@@ -750,7 +750,7 @@ const globalFeedbackHtml = '<div class="app-toast-stack" id="app-toast-stack" ar
 // i18n.js holds the dictionary + translation engine. It is injected into <head> (ahead of the
 // render-blocking stylesheet) so the first paint is already in the saved language, instead of
 // painting Chinese and rewriting it after the two vendored scripts at the end of <body> load.
-const i18nHeadHtml = '<script src="/js/i18n.js?v=20261114tsdate1"></script>';
+const i18nHeadHtml = '<script src="/js/i18n.js?v=20261118papua2"></script>';
 // One full translation pass at the end of <body>, where the whole document
 // exists but the two vendored scripts below have not been fetched yet. Anything
 // painted while they load is already in the right language. Must come after
@@ -765,7 +765,7 @@ for (const route of Object.keys(pageRoutes)) {
     .replace('/css/style.css?v=20260812transferfix1', '/css/style.css?v=20261114tsdate1')
     .replace('/js/customer-detail.js?v=20260731bankfix4', '/js/customer-detail.js?v=20261109mtd1')
     .replace('/css/style.css?v=20260802topbarflow1', '/css/style.css?v=20261001archive1')
-    .replace('/js/app.js?v=20260802platformsound3', '/js/app.js?v=20261113scope1');
+    .replace('/js/app.js?v=20260802platformsound3', '/js/app.js?v=20261118papua1');
 }
 
 function requireAdminPage(req, res, next) {
@@ -799,11 +799,26 @@ const ADMIN_ONLY_PAGES = new Set([
   "/top-referral.html",
 ]);
 
+// 实例时区 / 币种符号在**发页面时**注入（不是模块加载时拼进 pageRoutes：那时 getDb() 可能还没
+// 跑 bootstrapLocale，拿到的是默认值；后台改了 locale 也得重启才生效）。前端由 app.js 的
+// dashTimezone() / dashCurrencySymbol() 与 display-format.js 读取。
+const COLOR_SCHEME_META = '<meta name="color-scheme" content="light dark">';
+function localeMetaHtml() {
+  const { getLocale } = require("./lib/locale");
+  const l = getLocale();
+  const esc = (s) => String(s).replace(/[&<>"']/g, (c) => "&#" + c.charCodeAt(0) + ";");
+  return (
+    '<meta name="dash-timezone" content="' + esc(l.timezone) + '">' +
+    '<meta name="dash-currency" content="' + esc(l.currency) + '">' +
+    '<meta name="dash-currency-symbol" content="' + esc(l.symbol) + '">'
+  );
+}
+
 for (const [route, html] of Object.entries(pageRoutes)) {
   const guard = ADMIN_ONLY_PAGES.has(route) ? requireAdminPage : requirePageAccess;
   app.get(route, guard, (_req, res) => {
     res.set("Cache-Control", "no-store, no-cache, must-revalidate");
-    res.type("html").send(html);
+    res.type("html").send(html.replace(COLOR_SCHEME_META, COLOR_SCHEME_META + localeMetaHtml()));
   });
 }
 

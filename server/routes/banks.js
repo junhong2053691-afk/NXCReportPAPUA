@@ -473,7 +473,8 @@ router.post("/", (req, res) => {
   const bank_branch = String(bankBranchBody || req.body.bank || "").trim();
   const name = String(account_name || "").trim();
   if (!bank_branch && !name && !account_number && !payid) {
-    return res.status(400).json({ error: "请至少填写 BankBranch / NAME / 账号 / PAYID 之一" });
+    // PAPUA 页面上没有 PAYID 栏（PNG 没有 PayID），提示里不再提它；接口仍接受 payid（老数据兼容）。
+    return res.status(400).json({ error: "请至少填写 BankBranch / NAME / 账号 之一" });
   }
   const alertThreshold = normalizeAlertThreshold(alert_threshold);
   if (alertThreshold == null) {

@@ -3,12 +3,9 @@ const { readConfig } = require("./readConfig");
 const { syncStatePath } = require("./paths");
 const { runAtomic } = require("./auditLog");
 
-const PRESETS = [
-  { id: "aussiex6", name: "AussieX6", sort_order: 1 },
-  { id: "rolex66", name: "Rolex66", sort_order: 2 },
-  { id: "ezspin68", name: "EzSpin68", sort_order: 3 },
-  { id: "pokies7bet", name: "Pokies7Bet", sort_order: 4 },
-];
+// PAPUA 版不预置任何公司：公司一律由 admin 在「公司 / API」页新建。
+// 原版这里是 4 家澳洲公司，每次启动都会被补回来——别再往里加具体公司。
+const PRESETS = [];
 
 function maskToken(token) {
   const t = String(token || "");
@@ -131,7 +128,6 @@ function upsertCompany(db, data) {
 
 function seedCompaniesFromConfig(db) {
   const cfg = readConfig();
-  const platform = cfg.platform || {};
   const demoTenant = Boolean(cfg.demoTenant);
   if (demoTenant) {
     if (!getCompany(db, "demo")) {
@@ -147,9 +143,6 @@ function seedCompaniesFromConfig(db) {
     }
     return;
   }
-  const apiUrl = platform.apiUrl || platform.apiUrl || "";
-  const accessId = platform.accessId || platform.accessId || "";
-  const accessToken = platform.accessToken || platform.accessToken || platform.apiKey || "";
   for (const preset of PRESETS) {
     const exists = getCompany(db, preset.id);
     if (exists) {
@@ -160,14 +153,13 @@ function seedCompaniesFromConfig(db) {
       );
       continue;
     }
-    const isDefault = preset.id === "aussiex6";
     upsertCompany(db, {
       id: preset.id,
       name: preset.name,
-      api_url: isDefault ? apiUrl : "",
-      access_id: isDefault ? accessId : "",
-      access_token: isDefault ? accessToken : "",
-      enabled: isDefault ? 1 : 0,
+      api_url: "",
+      access_id: "",
+      access_token: "",
+      enabled: 0,
       sort_order: preset.sort_order,
     });
   }
@@ -199,7 +191,12 @@ function defaultCompanyId(db) {
       "SELECT id FROM companies WHERE enabled = 1 ORDER BY sort_order ASC LIMIT 1"
     )
     .get();
-  return row?.id || (readConfig().demoTenant ? "demo" : "aussiex6");
+  if (row?.id) return row.id;
+  if (readConfig().demoTenant) return "demo";
+  // 没有启用的公司时退到排序第一家（含未启用的）；一家都没有就返回空串，
+  // 由 requireCompany 回「请先选择公司」，而不是指向一家不存在的公司。
+  const first = db.prepare("SELECT id FROM companies ORDER BY sort_order ASC, name ASC LIMIT 1").get();
+  return first?.id || "";
 }
 
 module.exports = {

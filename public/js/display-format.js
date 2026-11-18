@@ -4,8 +4,22 @@
 // 转完余额的户口显示「-0.00」；OUT 列没有千分位。
 //
 // 时间：库里 deleted_at / decided_at / bank_account_events.created_at 是 SQLite datetime('now')
-// 写的 **UTC** 墙上时间（无时区标记）。entry_time / tx_time 本来就是悉尼墙上时间，别拿来转。
-const DISPLAY_TZ = "Australia/Sydney";
+// 写的 **UTC** 墙上时间（无时区标记）。entry_time / tx_time 本来就是实例时区的墙上时间，别拿来转。
+//
+// 时区跟随实例（server/index.js 注入的 <meta name="dash-timezone">），读不到（Node 测试里）
+// 就用 PAPUA 的 Pacific/Port_Moresby。函数名 sqlUtcToSydney 是历史名字，页面与测试都按它找，没改。
+const DEFAULT_DISPLAY_TZ = "Pacific/Port_Moresby";
+
+function displayTz() {
+  try {
+    if (typeof document !== "undefined") {
+      const el = document.querySelector('meta[name="dash-timezone"]');
+      const v = el && el.getAttribute("content");
+      if (v) return v;
+    }
+  } catch (_) {}
+  return DEFAULT_DISPLAY_TZ;
+}
 
 function sqlUtcToSydney(value, opts) {
   if (value == null || value === "") return "";
@@ -14,7 +28,7 @@ function sqlUtcToSydney(value, opts) {
   const ms = Date.parse(iso);
   if (!Number.isFinite(ms)) return raw.slice(0, 16);
   const parts = new Intl.DateTimeFormat("en-CA", {
-    timeZone: DISPLAY_TZ,
+    timeZone: displayTz(),
     year: "numeric",
     month: "2-digit",
     day: "2-digit",

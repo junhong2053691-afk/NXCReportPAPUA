@@ -723,11 +723,32 @@ if (typeof document !== "undefined") {
   });
 }
 
+// 实例时区 / 币种符号：server/index.js 发页面时注入 <meta name="dash-timezone"> 与
+// <meta name="dash-currency-symbol">（来自 app_settings 的实例 locale）。读不到时退到 PAPUA 的
+// Pacific/Port_Moresby / K。别再在页面脚本里写死时区或 "$"。
+function dashMeta(name, fallback) {
+  try {
+    const el = document.querySelector('meta[name="' + name + '"]');
+    const v = el && el.getAttribute("content");
+    if (v) return v;
+  } catch (_) {}
+  return fallback;
+}
+
+function dashTimezone() {
+  return dashMeta("dash-timezone", "Pacific/Port_Moresby");
+}
+
+function dashCurrencySymbol() {
+  return dashMeta("dash-currency-symbol", "K");
+}
+
+// 名字是历史遗留：实际按实例时区（dashTimezone）取「今天」。
 function todaySydney() {
   // en-CA is not a language choice: it is how we get an ISO YYYY-MM-DD key for
   // API params and <input type="date"> values. Do NOT route this through
   // dateLocale() -- localising it breaks every date filter.
-  return new Date().toLocaleDateString("en-CA", { timeZone: "Australia/Sydney" });
+  return new Date().toLocaleDateString("en-CA", { timeZone: dashTimezone() });
 }
 
 function todayKey() {
@@ -736,7 +757,7 @@ function todayKey() {
 
 function fmtMoney(n) {
   if (n == null || n === "") return "-";
-  return "$" + Number(n).toFixed(2);
+  return dashCurrencySymbol() + Number(n).toFixed(2);
 }
 
 function fmtExtraCount(n) {
@@ -745,7 +766,7 @@ function fmtExtraCount(n) {
 
 function fmtExtraTotalCell(n, cls) {
   const v = Number(n || 0);
-  if (v <= 0) return '<td class="extra-total ' + cls + '">$0.00</td>';
+  if (v <= 0) return '<td class="extra-total ' + cls + '">' + dashCurrencySymbol() + "0.00</td>";
   return '<td class="extra-total ' + cls + '">' + fmtMoney(v) + "</td>";
 }
 
@@ -772,8 +793,8 @@ function fmtDate(s) {
   if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) return raw;
   const d = new Date(raw);
   if (Number.isNaN(d.getTime())) return raw.replace("T", " ").slice(0, 16);
-  return d.toLocaleString("en-AU", {
-    timeZone: "Australia/Sydney",
+  return d.toLocaleString("en-GB", {
+    timeZone: dashTimezone(),
     year: "numeric",
     month: "2-digit",
     day: "2-digit",

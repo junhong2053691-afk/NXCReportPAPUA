@@ -274,7 +274,7 @@ const I18N = {
     "请填写金额或备注后再保存": "请填写金额或备注后再保存",
     "已更新": "已更新",
     "不绑银行": "不绑银行",
-    "请至少填写 BankBranch、NAME、ACCOUNT 或 PAYID 其中一项": "请至少填写 BankBranch、NAME、ACCOUNT 或 PAYID 其中一项",
+    "请至少填写 BankBranch、NAME 或 ACCOUNT 其中一项": "请至少填写 BankBranch、NAME 或 ACCOUNT 其中一项",
     "封禁于": "封禁于",
     "账号 ACC": "账号 ACC",
     "已恢复流水": "已恢复流水",
@@ -598,7 +598,7 @@ const I18N = {
     "请填写金额或备注后再保存": "Enter an amount or remark before saving",
     "已更新": "Updated",
     "不绑银行": "No bank binding",
-    "请至少填写 BankBranch、NAME、ACCOUNT 或 PAYID 其中一项": "Enter at least BankBranch, Name, Account, or PayID",
+    "请至少填写 BankBranch、NAME 或 ACCOUNT 其中一项": "Enter at least BankBranch, Name, or Account",
     "封禁于": "Banned on",
     "账号 ACC": "Account ACC",
     "已恢复流水": "Ledger restored",
@@ -894,9 +894,9 @@ const I18N_PHRASES_ZH = [
   // ("合计 ${money}", "今日新注册 ${n}") only ever produce a number here, and a
   // loose (.+) would rewrite real ledger data: "Total transfer 500" became
   // "合计 transfer 500" before this was tightened.
-  [/^Total ([-+$¥]?[\d.,][\d.,\s%]*)$/, "合计 $1"],
-  [/^New today ([-+$¥]?[\d.,][\d.,\s%]*)$/, "今日新注册 $1"],
-  [/^New registrations ([-+$¥]?[\d.,][\d.,\s%]*)$/, "新注册 $1"],
+  [/^Total ([-+$¥K]?[\d.,][\d.,\s%]*)$/, "合计 $1"],
+  [/^New today ([-+$¥K]?[\d.,][\d.,\s%]*)$/, "今日新注册 $1"],
+  [/^New registrations ([-+$¥K]?[\d.,][\d.,\s%]*)$/, "新注册 $1"],
   [/^Deposits (.+?) · Withdrawals (.+)$/, "充 $1 · 提 $2"],
   [/^Sort: (.+?) \| Total (.+)$/, "排序: $1 | 共 $2"],
   [/^Historical snapshot: (.+)$/, "历史快照: $1"],
@@ -906,9 +906,9 @@ const I18N_PHRASES_ZH = [
   // ones are anchored on digits to keep them off English ledger data.
   [/^Save failed: (.+)$/, "保存失败：$1"],
   [/^Last sync (.+)$/, "最后同步 $1"],
-  [/^Remaining ([-+$¥]?[\d.,][\d.,\s%]*)$/, "剩余 $1"],
-  [/^Short by ([-+$¥]?[\d.,][\d.,\s%]*)$/, "还差 $1"],
-  [/^Over by ([-+$¥]?[\d.,][\d.,\s%]*)$/, "超出 $1"],
+  [/^Remaining ([-+$¥K]?[\d.,][\d.,\s%]*)$/, "剩余 $1"],
+  [/^Short by ([-+$¥K]?[\d.,][\d.,\s%]*)$/, "还差 $1"],
+  [/^Over by ([-+$¥K]?[\d.,][\d.,\s%]*)$/, "超出 $1"],
   [/^Deleted ledger #(.+)$/, "已删除流水 #$1"],
   [/^Ledger #(.+)$/, "账单流水 #$1"],
   [/^C STATUS out of balance: (.+)$/, "C STATUS 未对平：$1"],

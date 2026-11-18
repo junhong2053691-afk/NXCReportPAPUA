@@ -8,17 +8,20 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { sqlUtcToSydney, moneyText } = require("../../public/js/display-format");
 
-test("UTC 墙上时间转悉尼：AEDT +11，跨日也对", () => {
-  assert.equal(sqlUtcToSydney("2026-11-06 03:30:00"), "2026-11-06 14:30");
-  assert.equal(sqlUtcToSydney("2026-11-05 13:30:00"), "2026-11-06 00:30");
+// PAPUA：页面没注入 <meta name="dash-timezone"> 时（Node 里就是这样）默认 Pacific/Port_Moresby，
+// 全年 UTC+10、没有夏令时。函数名 sqlUtcToSydney 是历史名字。
+test("UTC 墙上时间转实例时区（默认 PNG +10），跨日也对", () => {
+  assert.equal(sqlUtcToSydney("2026-11-06 03:30:00"), "2026-11-06 13:30");
+  assert.equal(sqlUtcToSydney("2026-11-05 14:30:00"), "2026-11-06 00:30");
 });
 
-test("AEST（冬令时）+10", () => {
+test("PNG 没有夏令时：7 月也是 +10", () => {
   assert.equal(sqlUtcToSydney("2026-07-01 02:00:00"), "2026-07-01 12:00");
 });
 
 test("只要日期", () => {
-  assert.equal(sqlUtcToSydney("2026-11-05 13:30:00", { dateOnly: true }), "2026-11-06");
+  assert.equal(sqlUtcToSydney("2026-11-05 14:30:00", { dateOnly: true }), "2026-11-06");
+  assert.equal(sqlUtcToSydney("2026-11-05 13:30:00", { dateOnly: true }), "2026-11-05", "+11 的悉尼这里会算成次日");
 });
 
 test("空值给空串，认不出的原样截前 16 位", () => {

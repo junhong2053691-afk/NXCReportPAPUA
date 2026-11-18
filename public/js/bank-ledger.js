@@ -135,10 +135,10 @@
     })));
     return id == null ? null : list.find((b) => b.id === id) || null;
   }
-  /** Sydney wall-clock HH:MM in 24-hour (h23). */
+  /** 实例时区（dashTimezone，见 app.js）的墙上时间 HH:MM，24 小时制（h23）。 */
   function nowTime() {
     const parts = new Intl.DateTimeFormat("en-GB", {
-      timeZone: "Australia/Sydney",
+      timeZone: dashTimezone(),
       hour: "2-digit",
       minute: "2-digit",
       hourCycle: "h23",
