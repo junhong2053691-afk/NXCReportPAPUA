@@ -37,8 +37,8 @@ function seedCompany(db, companyId) {
     sort_order: 2,
   });
   const inactive = addAccount(db, { company_id: companyId, bank_branch: "NAB Perth", active: 0, sort_order: 3 });
-  // 幽灵户。在钱的口径上与人头完全同等（isCountedInTotals），加它只为验证粒数总结
-  // 把两类分开数：少了它，「人头 N 粒」把 ghost 混进去也看不出来。
+  // 原来是幽灵户与 PG 户。PAPUA 2026-11-18 取消渠道类型后，库里残留的老类型值也必须被当成
+  // 普通运营中渠道：照样列在运营中、照样计入合计。刻意保留 account_kind 老值来守这条。
   const ghost = addAccount(db, {
     company_id: companyId,
     bank_branch: "Ubank Ghost",
@@ -102,34 +102,34 @@ test("/balance 的合计与页面 KPI total_balance 完全一致", () => {
   db.close();
 });
 
-test("/balance 只给在跑着的账户：运营中 + PG 两组，封禁整组不出现", () => {
+test("/balance 只给在跑着的账户：只有运营中一组（没有 PG 组），封禁整组不出现", () => {
   const db = bankDatabase();
   seedCompany(db, "alpha");
   const text = shown(renderBalance(db, [ALPHA], { dateKey: TODAY }));
 
   assert.match(text, /^运营中$/m);
-  assert.match(text, /^PaymentGateway（不计入合计）$/m);
+  assert.ok(!text.includes("PaymentGateway"), "PAPUA 取消了 PG 组\n" + text);
   // 封禁整组已经移到 /blocked——它回答的是另一个问题（封了多久、哪些能归档）。
   assert.ok(!text.includes("封禁中"), "封禁组不该再出现在 /balance 里\n" + text);
   assert.ok(!text.includes("Westpac Old"), "封禁账户不该出现在任何一组里\n" + text);
   assert.ok(!text.includes("123.00"), "封禁户的钱不该出现在 /balance 里\n" + text);
 
-  const operating = text.slice(text.indexOf("运营中"), text.indexOf("PaymentGateway"));
+  const operating = text.slice(text.indexOf("运营中"), text.indexOf("小计"));
   assert.ok(operating.includes("NAB Perth"), "遗留 active = 0 的运营中账户照样出现在运营中组");
-  assert.ok(operating.includes("Ubank Ghost"), "幽灵户在钱的口径上与人头同等，照样在运营中组");
+  assert.ok(operating.includes("Ubank Ghost"), "老的幽灵户就是普通渠道，在运营中组");
+  assert.ok(operating.includes("FastPay"), "老的 PG 户也是普通渠道，在运营中组");
   db.close();
 });
 
-test("/balance 明细模式底部给粒数总结，人头与幽灵分开数、封禁不算", () => {
+test("/balance 明细模式底部给粒数总结：只给运营中总数，不分人头 / 幽灵 / PG，封禁不算", () => {
   const db = bankDatabase();
   seedCompany(db, "alpha");
   const text = shown(renderBalance(db, [ALPHA], { dateKey: TODAY }));
 
-  // 3 而不是 4：fixture 里封禁那户也是 nominee，粒数的范围必须和上面那张表一致，
-  // 否则读者会去找第 4 粒在哪一行。
-  assert.match(text, /人头 3 粒/, "运营中的 nominee 是 normal/daily/inactive 三个\n" + text);
-  assert.match(text, /幽灵 1 粒/);
-  assert.match(text, /PG 1 粒/);
+  // 5 而不是 6：封禁那户不算，粒数的范围必须和上面那张表一致。
+  assert.match(text, /※ 运营中 5 粒/, "\n" + text);
+  assert.ok(!/人头|幽灵|PG \d+ 粒/.test(text), "\n" + text);
+  assert.match(text, /※ 合计不含封禁/);
   db.close();
 });
 
@@ -208,8 +208,8 @@ test("/balance 多公司默认只给概要：不展开账户，给出取明细�
 
   const text = shown(renderBalance(db, [ALPHA, BETA], { dateKey: TODAY }));
   assert.ok(!text.includes("CBA Sydney"), "概要模式不该出现单个账户——上百行是这次重排的起因");
-  assert.match(text, /AussieX6\s+3人\/1幽\s+[\d,]+\.\d{2}/, "每家公司一行小计 + 一列粒数");
-  assert.match(text, /Rolex66\s+3人\/1幽\s+[\d,]+\.\d{2}/);
+  assert.match(text, /AussieX6\s+5粒\s+[\d,]+\.\d{2}/, "每家公司一行小计 + 一列粒数");
+  assert.match(text, /Rolex66\s+5粒\s+[\d,]+\.\d{2}/);
   // 合计行刻意不填粒数：这一行回答的是钱。空格由 renderTable 补白，\s+ 照样吃掉。
   assert.match(text, /合计\s+[\d,]+\.\d{2}/);
   assert.match(text, /明细：\/balance alpha/, "概要必须给出看明细的办法");
@@ -236,7 +236,7 @@ test("/balance 概要模式列出超标账户，一个都没有时明确说没�
   db.close();
 });
 
-test("/balance 概要模式里封禁账户不参与超标提醒，PG 参与", () => {
+test("/balance 概要模式里封禁账户不参与超标提醒，老 PG 户照常参与", () => {
   const db = bankDatabase();
   const ids = seedCompany(db, "alpha");
   seedCompany(db, "beta");
@@ -248,7 +248,7 @@ test("/balance 概要模式里封禁账户不参与超标提醒，PG 参与", ()
   const text = shown(renderBalance(db, [ALPHA, BETA], { dateKey: TODAY }));
   const list = text.slice(text.indexOf("超标"));
   assert.ok(!list.includes("Westpac Old"), "封禁账户本来就不报警（bankAlerts.js:122-125）");
-  assert.ok(list.includes("FastPay"), "PG 不计入合计，但钱躺在里面照样要提醒");
+  assert.ok(list.includes("FastPay"), "运营中渠道超标就提醒");
   db.close();
 });
 

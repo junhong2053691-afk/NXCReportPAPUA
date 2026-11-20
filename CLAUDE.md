@@ -21,6 +21,15 @@
 >   银行资料、Copy info（改为五行）、申诉 CSV 都不再出现 PayID；`bank_accounts.payid` 列保留不删，接口仍接受。
 >   BSB 保留（BSP 的分行号也叫 BSB）。充值渠道分类（`lib/depositChannels.js` 与 `transactions.js` 两处同一份名单）
 >   认 BSP / WESTPAC / WBC / WPAC / ANZ / KINA，「Bank South Pacific」归到 BSP。账号位数不做校验（BSP 10 位，其他行不一）。
+> - **渠道规格（2026-11-18 用户要求）**：**不再区分人头 / 幽灵 / PaymentGateway**——表单没有 TYPE 栏，
+>   接口不接受 `account_kind`（POST 一律 `nominee`、PUT 不在白名单），启动迁移把老值归成 `nominee`；
+>   `isCountedInTotals` 只看生命周期（运营中全部计入总余额，没有 PG 例外），`blockedExpense` 也不再排除 PG；
+>   `KIND_LABELS` / `KIND_TAGS` / `kindOf` / `isPaymentGateway` 已删。Telegram `/balance` 只有「运营中」一组，
+>   粒数只给总数（`※ 运营中 N 粒`、概要列 `N粒`），`/blocked` 行尾不再挂类型标。支付渠道页汇总只剩「运营中」户数。
+>   **BankBranch 必填，格式 = 银行代号 + 分行号（如 `BSP968`）**：`lib/bankBranchFormat.js` 去空格 / 连字符、转大写，
+>   正则 `^[A-Z]{2,10}[0-9]{1,6}$`，POST / PUT 校验；`bank-channels.js` 有同一条正则做即时提示（测试守着两边一致）。
+>   **BSB 栏删掉**：表单、银行资料、Copy info（现四行）、申诉 CSV 都不再出现；`bsb` 列保留，接口仍接受。
+>   测试 `bank-branch-format.test.js`。下文关于人头 / 幽灵 / PG 的描述是原版的，以这里为准。
 > - **盘方 API 文档** https://bapidoc.k3o58k.com/（Wallet External API）。地址 = `https://<API 域名>/api/v1/index.php`，
 >   凭证在 Wallet Backoffice → Manage API 生成并加 IP 白名单。文档把 **`merchantId` 列为必填**：存在
 >   `companies.merchant_id`（2026-11-18 加，「公司 / API」页可填，只能是数字、可留空），留空就不发——原版不发也能用。

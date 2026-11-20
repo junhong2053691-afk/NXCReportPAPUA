@@ -15,34 +15,13 @@ const {
   isAlertEligible,
   isVisibleInTelegram,
   SQL_OPERATING,
-  KIND_LABELS,
-  KIND_TAGS,
-  kindOf,
-  kindLabel,
-  kindTag,
 } = require("../lib/bankLifecycle");
-const { displayWidth } = require("../lib/telegramFormat");
+const lifecycle = require("../lib/bankLifecycle");
 
-test("kindOf 对枚举外的值落 nominee，三个类型标显示等宽", () => {
-  assert.equal(kindOf({ account_kind: "nominee" }), "nominee");
-  assert.equal(kindOf({ account_kind: "ghost" }), "ghost");
-  assert.equal(kindOf({ account_kind: "payment_gateway" }), "payment_gateway");
-  // 与 routes/banks.js 的 normalizeKind 同口径。这是**显示**判定，不是钱的判定——
-  // 钱的判定在 isCountedInTotals，脏值在那边永远落在「计入合计」一侧。
-  assert.equal(kindOf({ account_kind: "garbage" }), "nominee");
-  assert.equal(kindOf({ account_kind: "" }), "nominee");
-  assert.equal(kindOf({}), "nominee");
-  assert.equal(kindOf(null), "nominee");
-
-  assert.equal(kindLabel({ account_kind: "ghost" }), "幽灵");
-  assert.equal(kindTag({ account_kind: "ghost" }), "幽");
-
-  // /blocked 把类型标挂在 <pre> 的行尾，三个标宽度一旦不齐那一列立刻散掉。
-  // 中文一个字顶两格，所以「人」「幽」各 2 格，「PG」也正好 2 格。
-  for (const key of Object.keys(KIND_TAGS)) {
-    assert.equal(displayWidth(KIND_TAGS[key]), 2, `${key} 的类型标必须是 2 格宽`);
+test("PAPUA 2026-11-18 取消渠道类型：不再导出人头 / 幽灵 / PG 的显示表", () => {
+  for (const name of ["KIND_LABELS", "KIND_TAGS", "kindOf", "kindLabel", "kindTag"]) {
+    assert.equal(lifecycle[name], undefined, `${name} 应已删除`);
   }
-  assert.deepEqual(Object.keys(KIND_TAGS), Object.keys(KIND_LABELS), "两张表的键必须一一对应");
 });
 
 // 六个输入 × 全部谓词的真值表。核心是最后两行：空值归 active（schema 默认），
@@ -96,13 +75,13 @@ test("三态在各谓词上的行为", () => {
   );
 });
 
-test("isCountedInTotals：状态 × PaymentGateway 交叉", () => {
+test("isCountedInTotals：只看生命周期，残留的老类型值（含 PG）一律计入（PAPUA 2026-11-18）", () => {
   assert.equal(isCountedInTotals({ lifecycle_status: "active", account_kind: "nominee" }), true);
   assert.equal(isCountedInTotals({ lifecycle_status: "active", account_kind: "ghost" }), true);
   assert.equal(
     isCountedInTotals({ lifecycle_status: "active", account_kind: "payment_gateway" }),
-    false,
-    "PG 的钱不是自有资金"
+    true,
+    "取消渠道类型后 PG 不再是例外"
   );
   assert.equal(isCountedInTotals({ lifecycle_status: "banned", account_kind: "nominee" }), false);
   assert.equal(isCountedInTotals({ lifecycle_status: "archived", account_kind: "nominee" }), false);

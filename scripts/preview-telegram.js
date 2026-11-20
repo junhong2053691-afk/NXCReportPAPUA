@@ -29,12 +29,13 @@ function mk(overrides, amount) {
   return id;
 }
 
-// 一家公司，四类账户各一个——刻意混长中文名与长户名，那是最容易把列顶歪的输入。
+// 一家公司几个账户——刻意混长中文名与长户名，那是最容易把列顶歪的输入。
+// （PAPUA 2026-11-18 起没有渠道类型之分，account_kind 一律默认 nominee。）
 mk({ bank_branch: "CBA Sydney", account_number: "100007122" }, 1500);
 mk({ bank_branch: "ANZ Melbourne", reset_daily_balance: 1, account_number: "100003344" }, 300.25);
 mk({ bank_branch: "NAB Perth", active: 0, account_number: "100009900" }, 777);
-mk({ bank_branch: "招商银行深圳分行", account_kind: "ghost", account_number: "100005566" }, 2500);
-mk({ bank_branch: "FastPay", account_kind: "payment_gateway", account_number: "" }, 9999);
+mk({ bank_branch: "招商银行深圳分行", account_number: "100005566" }, 2500);
+mk({ bank_branch: "FastPay", account_number: "" }, 9999);
 
 const bannedDirty = mk(
   {
@@ -47,7 +48,7 @@ const bannedDirty = mk(
   1230
 );
 const bannedGhost = mk(
-  { bank_branch: "Ubank 旧户", lifecycle_status: "banned", active: 0, account_kind: "ghost" },
+  { bank_branch: "Ubank 旧户", lifecycle_status: "banned", active: 0 },
   450
 );
 const bannedClean = mk(
@@ -55,7 +56,6 @@ const bannedClean = mk(
     bank_branch: "Bendigo Spare",
     lifecycle_status: "banned",
     active: 0,
-    account_kind: "payment_gateway",
     account_number: "100008800",
   },
   0

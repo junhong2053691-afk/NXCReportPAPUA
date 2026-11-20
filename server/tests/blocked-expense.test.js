@@ -85,12 +85,12 @@ test("解封当天扣回全部；归档 / 取消归档不变；同一天封又�
   assert.deepEqual(byDay(db, "2026-11-01", "2026-11-07"), { "2026-11-02": 30000, "2026-11-05": -30000 });
 });
 
-test("PG 封禁不算 EXPENSES", () => {
+test("残留老 PG 类型的户封禁也算 EXPENSES（PAPUA 2026-11-18 取消渠道类型）", () => {
   const db = bankDatabase();
   const pg = addAccount(db, { account_kind: "payment_gateway" });
   addLedger(db, pg, 500, "2026-11-01");
   ban(db, pg, "2026-11-02");
-  assert.deepEqual(byDay(db, "2026-11-01", "2026-11-03"), {});
+  assert.deepEqual(byDay(db, "2026-11-01", "2026-11-03"), { "2026-11-02": 50000 });
 });
 
 test("没有任何生命周期事件的封禁户：视作一直封禁，每天流水净额落在当天", () => {

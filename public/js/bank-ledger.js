@@ -1581,22 +1581,18 @@
   }
   function bankListRowHtml(b) {
     const stats = (dailyReport?.bankRows || []).find((r) => r.id === b.id);
-    const kind = String(b.account_kind || "nominee");
-    const isPG = kind === "payment_gateway";
     const excluded = BC.isBalanceExcluded(b);
     const live = Number(b.live_receiving) === 1;
     const full = liveBanks().length >= LIVE_MAX;
     const disabled = liveSaving || (full && !live);
     const bankLabel = bankBranchOf(b) || "未命名渠道";
     const accountName = String(b.account_name || "").trim();
+    // PAPUA 2026-11-18 取消渠道类型（人头 / 幽灵 / PG），这里不再挂类型标。
     const tags = (live ? '<span class="bk-flag bk-flag-live">实时收款</span>' : "")
-      + (isPG
-        ? '<span class="bk-flag bk-flag-pg" title="PaymentGateway 余额不计入合计">PG</span>'
-        : `<span class="kind-tag kind-${esc(kind)}">${esc(BC.KIND_LABEL[kind] || kind)}</span>`)
       + (BC.alertThresholdReached(b, dailyReport) ? '<span class="bk-flag bk-flag-alert" title="余额已达报警阈值">⚠️</span>' : "");
     const liveTitle = disabled && !live && !liveSaving ? tr("最多选 3 个") : tr("实时收款");
     const metric = (label, value, cls) => `<div class="bk-mini${cls ? ` ${cls}` : ""}"><span>${label}</span><strong translate="no">${value}</strong></div>`;
-    return `<article class="bk-bank-row${isPG ? " bk-bank-row-pg" : ""}${live ? " is-live" : ""}" data-id="${b.id}" role="listitem" tabindex="0" title="${esc(tr("点击查看这个渠道的交易记录"))}">
+    return `<article class="bk-bank-row${live ? " is-live" : ""}" data-id="${b.id}" role="listitem" tabindex="0" title="${esc(tr("点击查看这个渠道的交易记录"))}">
 <label class="bk-col-live${disabled ? " is-disabled" : ""}" title="${esc(liveTitle)}"><input type="checkbox" class="bk-live-chk" data-id="${b.id}" aria-label="${esc(liveTitle)}"${live ? " checked" : ""}${disabled ? " disabled" : ""}></label>
 <div class="bk-col-channel"><div class="bk-channel-tags">${tags}</div><div class="bk-channel-text"><strong translate="no">${esc(bankLabel)}</strong>${accountName ? `<span translate="no">${esc(accountName)}</span>` : ""}</div></div>
 <div class="bk-col-limit">${limitHtml(b)}</div>

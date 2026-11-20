@@ -252,34 +252,29 @@ function seedBanned(db, companyId, overrides, amount) {
   return id;
 }
 
-test("/blocked 每行标注人头 / 幽灵 / PG，单字标配一行图例", () => {
+test("/blocked 不再挂人头 / 幽灵 / PG 类型标与图例（PAPUA 2026-11-18 取消渠道类型）", () => {
   const db = seed(database());
   seedBanned(db, "alpha", { bank_branch: "NAB", account_name: "ETHAN JACK" }, 1230);
+  // 老数据里残留的类型值也不再露面。
   seedBanned(db, "alpha", { bank_branch: "Ubank", account_kind: "ghost" }, 450);
-  seedBanned(db, "alpha", { bank_branch: "FastPay", account_kind: "payment_gateway" }, 0);
 
   const text = flat(renderBlocked(db, [ALPHA]));
-  assert.match(text, /NAB[^\n]*1,230\.00 人/, "人头户行尾挂「人」");
-  assert.match(text, /Ubank[^\n]*450\.00 幽/, "幽灵户行尾挂「幽」");
-  assert.match(text, /FastPay[^\n]*0\.00 PG/);
-  // 标是单字，含义必须跟在同一条消息里（照 /balance 那条 marker 图例的规矩）。
-  assert.match(text, /人=人头/);
-  assert.match(text, /幽=幽灵/);
-  assert.ok(!text.includes("PG=PG"), "PG 的标就是 PG，不必再解释一遍\n" + text);
+  assert.match(text, /NAB[^\n]*1,230\.00$/m, "行尾不再挂类型标\n" + text);
+  assert.match(text, /Ubank[^\n]*450\.00$/m);
+  assert.ok(!/人=人头|幽=幽灵/.test(text), "不再有类型标图例\n" + text);
   db.close();
 });
 
-test("/blocked 含行尾类型标后，每行仍不超 TABLE_MAX_WIDTH", () => {
+test("/blocked 每行不超 TABLE_MAX_WIDTH", () => {
   const db = seed(database());
-  // 最坏输入：长中文渠道名 + 长户名。flag 不占 renderTable 的宽度预算，却照样占手机
-  // 屏幕——这条断言是 ENTRY_TABLE_WIDTH = TABLE_MAX_WIDTH - 3 唯一的保护。
+  // 最坏输入：长中文渠道名 + 长户名。
   seedBanned(
     db,
     "alpha",
     { bank_branch: "招商银行深圳分行营业部", account_name: "BRIDGET ISABELLA", account_number: "100007122" },
     1234567.89
   );
-  seedBanned(db, "alpha", { bank_branch: "Ubank 旧户", account_kind: "ghost" }, 0);
+  seedBanned(db, "alpha", { bank_branch: "Ubank 旧户" }, 0);
 
   for (const block of renderBlocked(db, [ALPHA])) {
     for (const m of block.matchAll(/<pre>([\s\S]*?)<\/pre>/g)) {
@@ -338,16 +333,15 @@ test("/blocked all 多公司明细：每家一节，尾注只出现一次", () =
   db.close();
 });
 
-test("周一那份自动汇总也带上了类型标——两个入口共用一个渲染器", () => {
+test("周一那份自动汇总与 /blocked 共用一个渲染器", () => {
   const db = seed(database());
-  seedBanned(db, "alpha", { bank_branch: "Ubank", account_kind: "ghost" }, 450);
+  seedBanned(db, "alpha", { bank_branch: "Ubank" }, 450);
 
-  // 这不是误伤：/blocked 与周报本来就该长一个样。改一处两处一起变，是想要的行为，
-  // 所以把它钉成断言，省得下次有人看到周报变了去「修」。
+  // /blocked 与周报本来就该长一个样。改一处两处一起变，是想要的行为。
   maybeSendCleanupDigest(db, { force: true });
   const text = shown(outbox(db).filter((r) => r.bot_key === "company:alpha"));
-  assert.match(text, /450\.00 幽/);
-  assert.match(text, /幽=幽灵/);
+  assert.match(text, /Ubank[^\n]*450\.00$/m);
+  assert.match(text, /在「渠道管理 → 封禁中」清账后即可归档/);
   db.close();
 });
 

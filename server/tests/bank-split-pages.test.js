@@ -82,11 +82,18 @@ test("封禁中按月查看：接口带最近一次封禁时间，当月口径�
   assert.match(channels, /reduce\(\(s, b\) => s \+ bankLedgerBalance\(b\), 0\)/);
 });
 
-test("支付渠道汇总：人头 / 幽灵按运营中的渠道数，不再显示运营中总数", () => {
-  assert.match(index, /id="ch-count-nominee"/);
-  assert.match(index, /id="ch-count-ghost"/);
-  assert.doesNotMatch(index, /id="ch-total-count"/);
-  assert.match(channels, /usableBanks\(\)\.forEach\(\(b\) => \{\s*const kind = String\(b\.account_kind \|\| "nominee"\);/);
+test("支付渠道汇总：只给运营中渠道数，不再分人头 / 幽灵 / PG（PAPUA 2026-11-18）", () => {
+  assert.match(index, /id="ch-count-operating"/);
+  assert.doesNotMatch(index, /id="ch-count-nominee"|id="ch-count-ghost"|id="ch-count-pg"/);
+  assert.match(channels, /count\.textContent = String\(usableBanks\(\)\.length\)/);
+});
+
+test("渠道表单：没有 TYPE / BSB 栏，BankBranch 按 BSP968 格式校验（PAPUA 2026-11-18）", () => {
+  assert.doesNotMatch(index, /id="f-kind"|id="f-bsb"/);
+  assert.match(index, /id="f-bankbranch"[^>]*placeholder="BSP968"/);
+  assert.doesNotMatch(channels, /f-kind|f-bsb|account_kind|KIND_LABEL/);
+  assert.match(channels, /\/\^\[A-Z\]\{2,10\}\[0-9\]\{1,6\}\$\/\.test\(bank_branch\)/);
+  assert.doesNotMatch(ledger, /account_kind|KIND_LABEL/);
 });
 
 test("支付渠道页 / 交易页点渠道行去交易记录并带 ?bank=；交易记录从地址栏读回筛选", () => {
@@ -212,7 +219,7 @@ test("交易记录流水表最新一条在最上面，序号最新的最大", ()
 });
 
 // PAPUA：PNG 没有 PayID，Copy info 从原版六行改为五行；库里有 payid 也不复制出去。
-test("Copy info 固定五行：BANK BRANCH / NAME / BSB / ACCOUNT / REMARK，没填的留空，不带 PAYID", () => {
+test("Copy info 固定四行：BANK BRANCH / NAME / ACCOUNT / REMARK，没填的留空，不带 PAYID / BSB", () => {
   const common = read("public", "js", "bank-common.js");
   const pick = (name) => {
     const m = common.match(new RegExp(`function ${name}\\([^)]*\\) \\{[\\s\\S]*?\\n  \\}`));
@@ -221,12 +228,12 @@ test("Copy info 固定五行：BANK BRANCH / NAME / BSB / ACCOUNT / REMARK，没
   };
   const bankCopyText = new Function(`${pick("bankBranchOf")}\n${pick("bankCopyText")}\nreturn bankCopyText;`)();
   assert.equal(
-    bankCopyText({ bank_branch: " BSP Boroko ", account_name: "Amy Lee", bsb: "088-950", account_number: "1001234567", payid: "amy@pay.id", note: "主收款" }),
-    "BANK BRANCH : BSP Boroko\nNAME : Amy Lee\nBSB : 088-950\nACCOUNT : 1001234567\nREMARK : 主收款"
+    bankCopyText({ bank_branch: " BSP968 ", account_name: "Amy Lee", bsb: "088-950", account_number: "1001234567", payid: "amy@pay.id", note: "主收款" }),
+    "BANK BRANCH : BSP968\nNAME : Amy Lee\nACCOUNT : 1001234567\nREMARK : 主收款"
   );
   assert.equal(
-    bankCopyText({ bank_branch: "Kina Bank", bsb: "083-111" }),
-    "BANK BRANCH : Kina Bank\nNAME :\nBSB : 083-111\nACCOUNT :\nREMARK :"
+    bankCopyText({ bank_branch: "KINA12", bsb: "083-111" }),
+    "BANK BRANCH : KINA12\nNAME :\nACCOUNT :\nREMARK :"
   );
-  assert.equal(bankCopyText(null).split("\n").length, 5);
+  assert.equal(bankCopyText(null).split("\n").length, 4);
 });

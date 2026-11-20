@@ -15,7 +15,7 @@
 // 它只把队列渲染成块数组交还给命令分发，同样不碰网络。）
 
 const { balanceFromLedger, bankBranchOf } = require("./bankReport");
-const { isBanned, cents, kindOf, kindTag, KIND_TAGS, KIND_LABELS } = require("./bankLifecycle");
+const { isBanned, cents } = require("./bankLifecycle");
 const { formatAmount } = require("./bankAlerts");
 const { formatSydneyDateTime } = require("./dates");
 const { TABLE_MAX_WIDTH, escapeHtml, renderTable } = require("./telegramFormat");
@@ -101,8 +101,7 @@ function entryRows(entries) {
     name: e.label,
     days: daysCell(e),
     amount: formatAmount(e.balance),
-    // 人头还是幽灵，是看封禁队列时第一个要问的问题——两类的处理路径完全不同。
-    flag: kindTag(e.account),
+    // 原来行尾挂类型标（人/幽/PG）。PAPUA 2026-11-18 取消渠道类型，标一并删掉。
   }));
 }
 
@@ -112,14 +111,8 @@ const COLUMNS = [
   { key: "amount", align: "right" },
 ];
 
-// 明细行的行尾挂一个类型标（人/幽/PG）。用 renderTable 的 flag 位是因为它不占宽度预算、
-// 而封禁账户永不报警（isAlertEligible 闸门）所以这个位子天然空着，不和渠道名抢 min:10。
-//
-// **但 flag 不占预算 ≠ 不占屏幕。** /balance 里 ⚠️ 只偶尔出现，整表偶尔超宽还能忍；
-// 这里**每一行**都有标，整表会恒定宽 3 格，TABLE_MAX_WIDTH 那条「手机上 <pre> 不横向
-// 滚动」的承诺就作废了。所以把表宽让出标 2 格 + 分隔空格 1 格，含标之后正好落回去。
-// 只给逐户明细用；总控那份概要没有 flag，照旧用默认宽度。
-const ENTRY_TABLE_WIDTH = TABLE_MAX_WIDTH - 3;
+// 行尾不再挂类型标，表宽回到默认的 TABLE_MAX_WIDTH（原来为了标让出 3 格）。
+const ENTRY_TABLE_WIDTH = TABLE_MAX_WIDTH;
 
 function digestTitle(companyName) {
   return companyName ? `🧹 封禁渠道待清理 · ${companyName}` : "🧹 封禁渠道待清理";
@@ -150,23 +143,11 @@ function cleanupGroupBlocks(queue, title) {
 }
 
 /**
- * 尾注。类型标是单字，含义必须跟在同一条消息里（照 /balance 那条 marker 图例的规矩），
- * 并且只说真的出现了的那几类——PG 的标就是 PG，不必再解释一遍，所以靠「标≠全称」过滤。
- *
- * emoji 与说明文字只放在 <pre> 外面：等宽宽度各平台不一致，混进表格会把列顶歪。
+ * 尾注。说明文字只放在 <pre> 外面：等宽宽度各平台不一致，混进表格会把列顶歪。
+ * （原来还有一行类型标图例「人=人头　幽=幽灵」，2026-11-18 随类型一起删掉。）
  */
-function cleanupFooter(queues) {
-  const kinds = new Set();
-  for (const queue of queues) {
-    for (const e of [...queue.dirty, ...queue.archivable]) kinds.add(kindOf(e.account));
-  }
-  const legend = Object.keys(KIND_TAGS)
-    .filter((k) => kinds.has(k) && KIND_TAGS[k] !== KIND_LABELS[k])
-    .map((k) => `${KIND_TAGS[k]}=${KIND_LABELS[k]}`);
-  const lines = [];
-  if (legend.length) lines.push(legend.join("　"));
-  lines.push("在「渠道管理 → 封禁中」清账后即可归档，归档后不再出现在任何列表里。");
-  return escapeHtml(lines.join("\n"));
+function cleanupFooter() {
+  return escapeHtml("在「渠道管理 → 封禁中」清账后即可归档，归档后不再出现在任何列表里。");
 }
 
 /** 公司 Bot 收的明细版（周一自动推送与 /blocked 单公司都走它）。返回块数组。 */

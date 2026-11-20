@@ -46,56 +46,13 @@ function isUsableForEntry(account) {
   return isOperating(account);
 }
 
-// 计不计进余额合计。PaymentGateway 的钱不是自有资金，历来不计——这条规则的唯一真源，
-// 后端 bankReport 与前端 isBalanceExcluded 都走它。
+// 计不计进余额合计——这条规则的唯一真源，后端 bankReport 与前端 isBalanceExcluded 都走它。
+//
+// 原版还排除 PaymentGateway（PG 的钱不是自有资金）。PAPUA（2026-11-18）取消了渠道类型
+// （人头 / 幽灵 / PG）：所有运营中渠道一视同仁、全部计入，不再看 account_kind。那一列保留
+// 不删，接口只写 nominee、启动迁移把老数据也归成 nominee。
 function isCountedInTotals(account) {
-  if (!isOperating(account)) return false;
-  return !isPaymentGateway(account);
-}
-
-// 是不是 PaymentGateway。钱的判定只问这一句：枚举外的脏值落在「不是 PG」一侧（计入）。
-// 封禁户余额计入 EXPENSES（blockedExpense.js）也用它排除 PG。
-function isPaymentGateway(account) {
-  return String(account?.account_kind || "nominee") === "payment_gateway";
-}
-
-// ---------------------------------------------------------- 渠道类型（account_kind）
-//
-// 枚举真源是 bankApply.js 的 ACCOUNT_KINDS；这里只管「怎么读给人看」，刻意不 require
-// 它——那边是整套入账流程，为三个字符串把它拖进 Telegram 的渲染链不值。
-//
-// 为什么住在本模块而不是渲染层：telegramRender 与 bankCleanupReport 两边都要用，而这
-// 两者的依赖只能单向（后者 require 前者取 splitSection），放进任一侧都会成环。本模块
-// 已经被双方 require，且已经是唯一读 account_kind 做语义判定的地方（isCountedInTotals）。
-//
-// 枚举外的值一律落 nominee，与 routes/banks.js 的 normalizeKind 同口径。这是个**显示**
-// 判定，不是钱的判定——钱的判定在 isCountedInTotals，那条只问「是不是 payment_gateway」，
-// 脏值在那边永远落在「计入合计」一侧，与这里互不影响。
-
-const KIND_LABELS = Object.freeze({
-  nominee: "人头",
-  ghost: "幽灵",
-  // 前端 public/js/bank-accounts.js 那份写的是全称 PaymentGateway；这里刻意用短名：
-  // Telegram 的 <pre> 只有 TABLE_MAX_WIDTH(34) 格，全称一个词就吃掉 14 格。
-  payment_gateway: "PG",
-});
-
-// 行内标记。<pre> 里要成列，所以三个标的**显示宽度必须一致**（都是 2 格，中文字一个
-// 顶两格）。换成全称「人头」(4 格) 与「PG」(2 格) 混用，那一列立刻散掉。
-// bank-lifecycle.test.js 有断言守着这条。
-const KIND_TAGS = Object.freeze({ nominee: "人", ghost: "幽", payment_gateway: "PG" });
-
-function kindOf(account) {
-  const raw = String(account?.account_kind || "").trim();
-  return Object.prototype.hasOwnProperty.call(KIND_LABELS, raw) ? raw : "nominee";
-}
-
-function kindLabel(account) {
-  return KIND_LABELS[kindOf(account)];
-}
-
-function kindTag(account) {
-  return KIND_TAGS[kindOf(account)];
+  return isOperating(account);
 }
 
 // 要不要参与 alert_threshold 阈值报警。只看生命周期：运营中就报。遗留的 active 列
@@ -169,12 +126,6 @@ module.exports = {
   isArchived,
   isUsableForEntry,
   isCountedInTotals,
-  isPaymentGateway,
-  KIND_LABELS,
-  KIND_TAGS,
-  kindOf,
-  kindLabel,
-  kindTag,
   isAlertEligible,
   isVisibleInTelegram,
   SQL_OPERATING,

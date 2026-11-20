@@ -47,7 +47,8 @@ test("CSV：户口抬头、期间、笔数、合计，然后明细", () => {
   const lines = csv.split("\r\n");
   assert.equal(lines[0], "Account,8. Ubank SAHMARA");
   assert.ok(lines.includes("Account name,SAHMARA KIRBY"));
-  assert.ok(lines.includes("BSB,082-001"));
+  // 2026-11-18 起 BSB 不再出现（分行号在 BankBranch 里，如 BSP968），库里有值也不导出。
+  assert.ok(!lines.some((l) => l.startsWith("BSB,")));
   assert.ok(lines.includes("Account number,9876 5432"));
   assert.ok(lines.includes("Period,2026-10-01 to 2026-10-02"));
   assert.ok(lines.includes("Deposits,2"));

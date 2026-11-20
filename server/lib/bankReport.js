@@ -534,8 +534,8 @@ function computeBankDailyReport(db, companyId, opts = {}) {
       ledger_rows: rows.length,
       // EXPENSES 里属于封禁户余额的那一份，正数 = 开销（REPORT 里显示为负）。
       blocked_expense: blockedExpense,
-      // 汇总口径的唯一真源：只有运营中的非 PG 账户进合计。封禁与归档的钱不算自有
-      // 余额，PG 里的钱不是自有资金。前端 isBalanceExcluded 是这条规则的镜像。
+      // 汇总口径的唯一真源：只有运营中的账户进合计。封禁与归档的钱不算自有余额
+      // （PAPUA 2026-11-18 起不再有 PG 例外）。前端 isBalanceExcluded 是这条规则的镜像。
       total_balance: [...bankMap.values()].reduce((s, b) => {
         if (!isCountedInTotals(b)) return s;
         return s + money(b.balance);

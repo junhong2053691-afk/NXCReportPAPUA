@@ -1,6 +1,6 @@
 // /balance 与 /today 的消息渲染。
 //
-// /balance 只回答「在跑着的钱在哪」：运营中 + PaymentGateway 两组，**封禁账户整组不在
+// /balance 只回答「在跑着的钱在哪」：只列运营中渠道，**封禁账户整组不在
 // 这里**。封进去的钱由 /blocked 回答（lib/bankCleanupReport.js，与每周一那份待清理汇总
 // 共用同一套采集与版式）。
 //
@@ -27,8 +27,6 @@ const {
   isBanned,
   isAlertEligible,
   isVisibleInTelegram,
-  kindOf,
-  KIND_LABELS,
 } = require("./bankLifecycle");
 const {
   TABLE_MAX_WIDTH,
@@ -113,43 +111,20 @@ function accountRows(entries, nameWidth) {
 }
 
 /**
- * 「粒数」= 在跑着的账户构成。
+ * 「粒数」= 在跑着的账户数。
  *
- * 刻意只数 operating + gateways，**不数封禁**——/balance 的范围就是「在跑着的」，粒数
- * 和它上面那张表必须是同一批账户，否则读者会去找那几粒在哪一行。
- *
- * ghost 与 nominee 在钱的口径上完全同等（isCountedInTotals，bank-lifecycle.test.js 有
- * 断言），分开数只为回答另一个问题：这家现在靠几个人头、几个幽灵在跑。
+ * 刻意**不数封禁**——/balance 的范围就是「在跑着的」，粒数和它上面那张表必须是同一批
+ * 账户，否则读者会去找那几粒在哪一行。PAPUA（2026-11-18）取消了渠道类型，原来的
+ * 「人头 N 粒 · 幽灵 N 粒 · PG N 粒」只剩一个总数。
  */
-function countsOf(operating, gateways) {
-  let nominee = 0;
-  let ghost = 0;
-  for (const e of operating) {
-    if (kindOf(e.account) === "ghost") ghost++;
-    else nominee++;
-  }
-  return { nominee, ghost, gateway: gateways.length };
-}
-
 /** 明细模式脚注里那句总结。只给粒数不给小计：钱的数字上面那张表已经逐行给过了。 */
-function countsNote(counts) {
-  const parts = [];
-  if (counts.nominee) parts.push(`${KIND_LABELS.nominee} ${counts.nominee} 粒`);
-  if (counts.ghost) parts.push(`${KIND_LABELS.ghost} ${counts.ghost} 粒`);
-  if (counts.gateway) parts.push(`${KIND_LABELS.payment_gateway} ${counts.gateway} 粒`);
-  // 0 粒的那一类不占位置——照 marker 图例那条规矩，只说真的出现了的东西。
-  return parts.length ? "※ 构成：" + parts.join(" · ") : null;
+function countsNote(count) {
+  return count ? `※ 运营中 ${count} 粒` : null;
 }
 
-/**
- * 概要模式那一列。PG 刻意不进这一列：34 格的表装不下第三个数，而 PG 本来也不计入
- * 合计，「这家靠几个人头几个幽灵在跑」才是看概要的人要的那条信息。
- */
-function countsCell(counts) {
-  const parts = [];
-  if (counts.nominee) parts.push(`${counts.nominee}人`);
-  if (counts.ghost) parts.push(`${counts.ghost}幽`);
-  return parts.join("/");
+/** 概要模式那一列。 */
+function countsCell(count) {
+  return count ? `${count}粒` : "";
 }
 
 // 只在真的有封禁账户时才提一句，且不带数字不带金额：/balance 已经不回答封禁的问题了，
@@ -202,16 +177,15 @@ function splitSection(title, lines) {
 }
 
 /**
- * 读一家公司的账户，分「运营中 / PaymentGateway」两组。
+ * 读一家公司的运营中账户（PAPUA 2026-11-18 起没有 PaymentGateway 那一组了）。
  *
  * **封禁账户整组不在这里露面。** /balance 只回答「在跑着的钱在哪」；封进去的钱封了
  * 多久、哪些已经可以归档，由 /blocked 回答（lib/bankCleanupReport.js，与每周汇总同一
  * 份版式）。所以这里对封禁户只数个数——那个数字唯一的用途是决定要不要在末尾提一句
  * /blocked，连 displayBalanceForAccount 那次 SQL 都不必跑。
  *
- * 小计口径仍然刻意与页面 KPI 对齐（bankReport.js 的 total_balance / isCountedInTotals）：
- * 排除 PaymentGateway。否则 Telegram 里的总额和后台页面上的 sum-balance 对不上，报警的
- * 可信度立刻归零。
+ * 小计口径仍然刻意与页面 KPI 对齐（bankReport.js 的 total_balance / isCountedInTotals）。
+ * 否则 Telegram 里的总额和后台页面上的 sum-balance 对不上，报警的可信度立刻归零。
  *
  * 已归档账户在入口就被滤掉——它们已经清零并退役，列出来只会占版面。注意 count 现在是
  * 「在 /balance 里露面的行数」而不是账户总数：「（无支付渠道）」与「合计 0.00」的判定
@@ -220,28 +194,22 @@ function splitSection(title, lines) {
 function collectCompany(db, company, dateKey) {
   const accounts = listAccounts(db, company.id).filter(isVisibleInTelegram);
   const operating = [];
-  const gateways = [];
   let bannedCount = 0;
   for (const account of accounts) {
     if (isBanned(account)) {
       bannedCount++;
       continue;
     }
-    const entry = accountEntry(db, account, dateKey);
-    if (kindOf(account) === "payment_gateway") gateways.push(entry);
-    else operating.push(entry);
+    operating.push(accountEntry(db, account, dateKey));
   }
   return {
     company,
-    count: operating.length + gateways.length,
+    count: operating.length,
     bannedCount,
     operating,
-    gateways,
-    counts: countsOf(operating, gateways),
     subtotal: operating.reduce((s, e) => s + money(e.balance), 0),
-    // PG 留着：不计入合计，但钱躺在里面照样要提醒。封禁户本来就不参与报警判定
-    // （bankAlerts.js:122-125），现在连行都没有了。
-    over: [...operating, ...gateways].filter((e) => e.over).map((entry) => ({ company, entry })),
+    // 封禁户本来就不参与报警判定（bankAlerts.js 的 isAlertEligible），现在连行都没有了。
+    over: operating.filter((e) => e.over).map((entry) => ({ company, entry })),
   };
 }
 
@@ -256,10 +224,6 @@ function companyDetailBlocks(section, layout) {
   if (section.operating.length) rows.push(...accountRows(section.operating, layout.nameWidth));
   else rows.push({ raw: "（无）" });
   rows.push({ divider: true }, { name: "小计", amount: formatAmount(section.subtotal) });
-  if (section.gateways.length) {
-    rows.push({ raw: "" }, { raw: "PaymentGateway（不计入合计）" });
-    rows.push(...accountRows(section.gateways, layout.nameWidth));
-  }
   const { lines } = renderTable(rows, layout.columns, { maxWidth: layout.width });
   return splitSection(title, lines);
 }
@@ -306,7 +270,7 @@ function renderBalance(db, companies, opts = {}) {
     const amounts = [totalText];
     for (const sec of sections) {
       amounts.push(formatAmount(sec.subtotal));
-      for (const e of [...sec.operating, ...sec.gateways]) amounts.push(e.amount);
+      for (const e of sec.operating) amounts.push(e.amount);
     }
     const layout = balanceLayout(amounts);
     const blocks = [header];
@@ -318,27 +282,18 @@ function renderBalance(db, companies, opts = {}) {
         maxWidth: layout.width,
       });
       // 标记是单字，含义必须跟在同一条消息里——但只在真的出现了才占一行宽度。
-      const shownMarkers = sections.flatMap((sec) =>
-        [...sec.operating, ...sec.gateways].map((e) => e.marker)
-      );
+      const shownMarkers = sections.flatMap((sec) => sec.operating.map((e) => e.marker));
       const marks = [];
       if (shownMarkers.some((m) => m.includes("日"))) marks.push("日=当日净额");
       // 多公司明细（/balance all）时粒数是整条消息的合计——脚注跟着合计块走，一条
       // 消息一份，不必每家重复一遍。
-      const totalCounts = sections.reduce(
-        (acc, sec) => ({
-          nominee: acc.nominee + sec.counts.nominee,
-          ghost: acc.ghost + sec.counts.ghost,
-          gateway: acc.gateway + sec.counts.gateway,
-        }),
-        { nominee: 0, ghost: 0, gateway: 0 }
-      );
+      const totalCount = sections.reduce((n, sec) => n + sec.count, 0);
       // 分行而不是一长行：说明文字在 <pre> 外面，太长会在手机上折得很难看。
-      // 「※ 合计不含 PG 与封禁」保留原文：它声明的是与页面 KPI 对齐的合计口径。封禁户
-      // 虽然不再露面，改成「不含 PG」反而让人以为封禁的钱算进去了。
+      // 「※ 合计不含封禁」声明的是与页面 KPI 对齐的合计口径：封禁户虽然不再露面，
+      // 不写明会让人以为封禁的钱算进去了。
       const note = [
-        countsNote(totalCounts),
-        "※ 合计不含 PG 与封禁",
+        countsNote(totalCount),
+        "※ 合计不含封禁",
         marks.length ? "　" + marks.join("　") : null,
       ]
         .filter(Boolean)
@@ -359,7 +314,7 @@ function renderBalance(db, companies, opts = {}) {
   for (const sec of sections) {
     rows.push({
       name: companyName(sec.company),
-      kinds: sec.count ? countsCell(sec.counts) : "",
+      kinds: countsCell(sec.count),
       // 一粒在跑的都没有但有封禁户：说「无渠道」是错的，这家有渠道，只是全封了。
       // 两个词刻意同宽（10 格），换哪个都不会把金额列顶宽。
       amount: sec.count
@@ -375,14 +330,14 @@ function renderBalance(db, companies, opts = {}) {
   const { lines } = renderTable(rows, [
     { key: "name", align: "left", min: 8 },
     // 右对齐不是为了好看，是为了别被截断：renderTable 超宽时只压缩 left 列
-    // （telegramFormat.js 的压缩循环跳过 right），「3人/1幽」截成「3人/…」毫无意义。
+    // （telegramFormat.js 的压缩循环跳过 right），粒数被截掉毫无意义。
     { key: "kinds", align: "right" },
     { key: "amount", align: "right" },
   ]);
 
   const blocks = [
     header,
-    pre(lines) + "\n" + escapeHtml("※ 合计不含 PG 与封禁"),
+    pre(lines) + "\n" + escapeHtml("※ 合计不含封禁"),
     ...overBlocks(over),
     `明细：/balance ${companies[0].id}`,
   ];

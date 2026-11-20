@@ -11,7 +11,7 @@
   const BC = window.BankCommon;
   const {
     tr, esc, ledgerNameText, fmt, fmtMetric, parseNum, statusLabel, statusClass,
-    KIND_LABEL, bankBranchOf, tabLabel, isBalanceExcluded,
+    bankBranchOf, tabLabel, isBalanceExcluded,
   } = BC;
 
   let bankRows = [];
@@ -107,7 +107,6 @@
       outflow: Math.abs(Number(stats?.total_outflow ?? b.total_outflow ?? 0)),
       displayBalance: bankDisplayBalance(b),
       excluded: isBalanceExcluded(b),
-      isPG: String(b.account_kind || "nominee") === "payment_gateway",
       overAlert: BC.alertThresholdReached(b, dailyReport),
     };
   }
@@ -115,9 +114,7 @@
     const alertFlag = stats.overAlert
       ? '<span class="bk-flag bk-flag-alert" title="余额已达报警阈值">⚠️</span>'
       : "";
-    if (stats.isPG) {
-      return '<span class="bk-flag bk-flag-pg" title="PaymentGateway 余额不计入合计">PG</span>' + alertFlag;
-    }
+    // PAPUA 2026-11-18 取消渠道类型（人头 / 幽灵 / PG），不再挂类型标。
     // 「使用中 / 未启用」2026-11-09 取消，换成只读的「实时收款」标（在交易页的渠道列表里勾）。
     return (Number(b.live_receiving) ? '<span class="bk-flag bk-flag-live">实时收款</span>' : "") + alertFlag;
   }
@@ -131,9 +128,9 @@
     const handle = draggable
       ? `<button type="button" class="bk-order-handle" draggable="true" aria-label="Drag ${esc(bankLabel)} to reorder" title="Drag to reorder"><i data-lucide="grip-vertical"></i></button>`
       : "";
-    return `<article class="bk-bank-row${stats.isPG ? " bk-bank-row-pg" : ""}" data-id="${b.id}" role="listitem" tabindex="0"${drag} title="${esc(tr("点击查看这个渠道的交易记录"))}">
+    return `<article class="bk-bank-row" data-id="${b.id}" role="listitem" tabindex="0"${drag} title="${esc(tr("点击查看这个渠道的交易记录"))}">
 <div class="bk-col-order">${handle}<span class="bk-row-no">${index + 1}</span></div>
-<div class="bk-col-channel"><span class="bk-field-group-label bk-channel-label">BANK BRANCH</span><div class="bk-channel-name"><strong translate="no">${esc(bankLabel)}</strong>${bankDirectoryStatusHtml(b, stats)}</div>${nameHtml}<div class="bk-channel-meta"><span class="kind-tag kind-${esc(b.account_kind || "nominee")}">${esc(KIND_LABEL[b.account_kind] || b.account_kind || "人头")}</span></div></div>
+<div class="bk-col-channel"><span class="bk-field-group-label bk-channel-label">BANK BRANCH</span><div class="bk-channel-name"><strong translate="no">${esc(bankLabel)}</strong>${bankDirectoryStatusHtml(b, stats)}</div>${nameHtml}</div>
 <div class="bk-col-info"><span class="bk-field-group-label">银行资料</span>${BC.bankInfoHtml(b)}</div>
 <div class="bk-col-balance"><div class="bk-metric-grid"><div class="bk-metric bk-metric-balance"><span>BALANCE</span><strong class="bk-row-balance${stats.excluded ? " bk-balance-excluded" : ""}">${fmt(stats.displayBalance)}</strong></div><div class="bk-metric"><span>COUNT</span><strong>${fmtMetric(stats.txCount)}</strong></div><div class="bk-metric bk-metric-outflow"><span>TOTAL OUTFLOW</span><strong>${fmt(stats.outflow)}</strong></div></div>${stats.excluded ? '<span class="bk-row-flow bk-excluded-note">不计入总余额</span>' : ""}</div>
 <div class="bk-col-actions"><button type="button" class="bk-copy-btn" data-copy-bank-id="${b.id}" title="Copy complete bank information"><i data-lucide="copy"></i><span>Copy info</span></button><div class="bk-row-acts"><button type="button" class="btn btn-outline btn-xs bkd-edit-btn" data-id="${b.id}">${esc(tr("编辑"))}</button><button type="button" class="btn btn-outline btn-xs bkd-ban-btn" data-id="${b.id}">${esc(tr("封禁"))}</button><button type="button" class="btn btn-outline btn-xs bkd-adjust-btn admin-only" data-id="${b.id}">${esc(tr("校正余额"))}</button>${bkdToggleHtml(b)}</div></div>
@@ -179,10 +176,8 @@
     bankModalLastFocus = document.activeElement;
     editingBankId = row ? row.id : null;
     document.getElementById("bank-modal-title").textContent = row ? "编辑支付渠道" : "新增支付渠道";
-    document.getElementById("f-kind").value = row?.account_kind || "nominee";
     document.getElementById("f-bankbranch").value = bankBranchOf(row);
     document.getElementById("f-name").value = row?.account_name || "";
-    document.getElementById("f-bsb").value = row?.bsb || "";
     document.getElementById("f-account").value = row?.account_number || "";
     document.getElementById("f-note").value = row?.note || "";
     // 0 表示未启用，显示为空而不是 "0"，和 placeholder「留空 = 不启用」对齐。
@@ -210,12 +205,17 @@
     restoreBankModalFocus();
   }
   function saveBankModal() {
-    const bank_branch = document.getElementById("f-bankbranch").value.trim();
+    // PAPUA（2026-11-18）：BankBranch 必填，格式 = 银行代号 + 分行号（BSP968）。去空格 / 连字符、转大写，
+    // 与服务端 lib/bankBranchFormat.js 同一条规则（那边才是闸门，这里只是即时提示）。
+    const branchInput = document.getElementById("f-bankbranch");
+    const bank_branch = branchInput.value.replace(/[\s-]+/g, "").toUpperCase();
+    branchInput.value = bank_branch;
     const account_name = document.getElementById("f-name").value.trim();
     const account_number = document.getElementById("f-account").value.trim();
-    // PAPUA：表单没有 PAYID 栏（PNG 没有 PayID）。不往 body 里放 payid，编辑老户口时库里的值原样保留。
-    if (!bank_branch && !account_name && !account_number) {
-      document.getElementById("bank-modal-err").textContent = "请至少填写 BankBranch、NAME 或 ACCOUNT 其中一项";
+    // 表单没有 PAYID / BSB / TYPE 栏：不往 body 里放这几个字段，编辑老户口时库里的值原样保留。
+    if (!/^[A-Z]{2,10}[0-9]{1,6}$/.test(bank_branch)) {
+      document.getElementById("bank-modal-err").textContent = "BankBranch 格式：银行代号 + 分行号，例如 BSP968";
+      branchInput.focus();
       return;
     }
     const thresholdRaw = document.getElementById("f-alert-threshold").value.replace(/,/g, "").trim();
@@ -225,10 +225,8 @@
     }
     const body = {
       bank_branch, account_name,
-      bsb: document.getElementById("f-bsb").value.trim(),
       account_number,
       note: document.getElementById("f-note").value.trim(),
-      account_kind: document.getElementById("f-kind").value,
       reset_daily_balance: document.getElementById("f-reset-daily").checked ? 1 : 0,
       alert_threshold: thresholdRaw ? Number(thresholdRaw) : 0,
     };
@@ -367,7 +365,6 @@
         ${bannedInfo}
         ${bkdInfoPair("银行", bankBranchOf(b))}
         ${bkdInfoPair("户名", b.account_name)}
-        ${bkdInfoPair("BSB", b.bsb, true)}
         ${bkdInfoPair("账号 ACC", b.account_number, true)}
         ${bkdInfoPair("余额", fmt(bankDisplayBalance(b)))}
         ${bkdInfoPair("备注", b.note)}
@@ -380,7 +377,7 @@
         }</span></div>
       </div>`;
 
-      const txSection = `<div class="bkd-tx-toolbar"><button type="button" class="btn btn-outline btn-xs bkd-download-btn" data-id="${b.id}" title="这个户口全部客户入账，带户名、BSB、账号与合计，给银行申诉用">下载申诉记录 (CSV)</button></div><div class="bkd-tx-wrap">
+      const txSection = `<div class="bkd-tx-toolbar"><button type="button" class="btn btn-outline btn-xs bkd-download-btn" data-id="${b.id}" title="这个户口全部客户入账，带户名、账号与合计，给银行申诉用">下载申诉记录 (CSV)</button></div><div class="bkd-tx-wrap">
         <div class="bkd-tx-col">
           <div class="bkd-tx-title bkd-tx-in-title">最近 10 笔入账</div>
           ${recentIn.length
@@ -397,8 +394,9 @@
 
       // 事件码 / 类型码转中文（display-format.js）；操作人与封禁原因是租户数据，不翻译。
       const evList = events.slice(0, 10).map((e) => {
+        // 「新建」事件的 note 以前存渠道类型（人头 / 幽灵 / PG），2026-11-18 取消类型后不再显示。
         const note = e.event === "created"
-          ? ` · <span>${esc(window.accountKindLabel(e.note))}</span>`
+          ? ""
           : (e.note ? ` · <span translate="no">${esc(e.note)}</span>` : "");
         return `<li><strong>${esc(window.accountEventLabel(e.event))}</strong><span class="bkd-ev-time"> ${esc(window.sqlUtcToSydney(e.created_at))}</span>${e.actor ? ` · <span translate="no">${esc(e.actor)}</span>` : ""}${note}</li>`;
       }).join("") || "<li>暂无记录</li>";
@@ -494,7 +492,6 @@
     return `<div class="${cls}" data-id="${b.id}">
   <div class="bkd-item-head">
     ${noTag}
-    <span class="kind-tag kind-${esc(b.account_kind || "nominee")}">${esc(KIND_LABEL[b.account_kind] || b.account_kind || "人头")}</span>
     <span class="bkd-item-name" translate="no">${esc(bankBranchOf(b) || "Bank")}<span class="bkd-item-sub"> ${esc(b.account_name || "")}</span></span>
     ${statusTag}
     ${b.banned_at && (banned || archived) ? `<span class="bkd-ban-date"><span>${esc(tr("封禁于"))}</span> <span translate="no">${esc(window.sqlUtcToSydney(b.banned_at, { dateOnly: true }))}</span></span>` : ""}
@@ -801,25 +798,16 @@
       return rows;
     }
     const order = usableBanks();
-    panel.innerHTML = `<div class="bk-channel-list${searching ? " is-searching" : ""}" id="bk-channel-list" role="list" aria-label="Payment channel list"><div class="bk-channel-list-head" aria-hidden="true"><span class="bk-col-order">排序</span><span class="bk-col-channel">BANK BRANCH / NAME</span><span class="bk-col-info">BSB / ACCOUNT / PAYID</span><span class="bk-col-balance">BALANCE / COUNT / TOTAL OUTFLOW</span><span class="bk-col-actions">操作</span></div>${rows.map((b) => bankDirectoryRowHtml(b, order.findIndex((x) => x.id === b.id), !searching)).join("")}</div>`;
+    panel.innerHTML = `<div class="bk-channel-list${searching ? " is-searching" : ""}" id="bk-channel-list" role="list" aria-label="Payment channel list"><div class="bk-channel-list-head" aria-hidden="true"><span class="bk-col-order">排序</span><span class="bk-col-channel">BANK BRANCH / NAME</span><span class="bk-col-info">ACCOUNT</span><span class="bk-col-balance">BALANCE / COUNT / TOTAL OUTFLOW</span><span class="bk-col-actions">操作</span></div>${rows.map((b) => bankDirectoryRowHtml(b, order.findIndex((x) => x.id === b.id), !searching)).join("")}</div>`;
     return rows;
   }
 
-  // 顶部汇总：总余额 + 运营中的渠道按类型数（人头 / 幽灵，有 PG 才显示 PG）。
+  // 顶部汇总：总余额 + 运营中渠道数（2026-11-18 起不再按人头 / 幽灵 / PG 分开数）。
   function renderChannelSummary() {
     const balance = document.getElementById("ch-total-balance");
     if (balance) balance.textContent = fmt(totalBalance());
-    const counts = { nominee: 0, ghost: 0, payment_gateway: 0 };
-    usableBanks().forEach((b) => {
-      const kind = String(b.account_kind || "nominee");
-      counts[kind in counts ? kind : "nominee"] += 1;
-    });
-    const set = (id, n) => { const el = document.getElementById(id); if (el) el.textContent = String(n); };
-    set("ch-count-nominee", counts.nominee);
-    set("ch-count-ghost", counts.ghost);
-    set("ch-count-pg", counts.payment_gateway);
-    const pg = document.getElementById("ch-count-pg-wrap");
-    if (pg) pg.hidden = counts.payment_gateway === 0;
+    const count = document.getElementById("ch-count-operating");
+    if (count) count.textContent = String(usableBanks().length);
   }
 
   // ---- 封禁中 · 按月查看 -------------------------------------------------------

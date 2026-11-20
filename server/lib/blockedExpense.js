@@ -5,7 +5,7 @@
 // 封禁 / 归档户里躺着的钱不算自有余额（total_balance 不含它们），也不会凭空消失——
 // 它被当成一笔开销。只改报表口径，**不写任何流水**：
 //
-//   stuck(X)          = 截至 X 日结束时处于封禁 / 归档的非 PG 户，各自累计余额之和
+//   stuck(X)          = 截至 X 日结束时处于封禁 / 归档的户，各自累计余额之和
 //   封禁EXPENSES(D)   = stuck(D) − stuck(D−1)
 //
 // 于是：封禁当天 +余额；之后哪天「转出余额」，那天 −转出数；解封当天 −全部；
@@ -15,9 +15,7 @@
 // 所以同一天两边的数逐分相等（blocked-expense.test.js 守着）。
 //
 // 刻意的取舍：
-// - **PG 不算**：PG 的钱本来就不是自有资金（isCountedInTotals），封禁一个 PG 不是我方损失，
-//   解封它也不会「找回」一笔出现在 total_balance 里的钱。用的是**当前** account_kind，
-//   类型变更没有历史，接受。
+// - 原版**不算 PG**（PG 的钱不是自有资金）。PAPUA 2026-11-18 取消渠道类型，所有户都算。
 // - **忽略 reset_daily_balance**：问的是「这户里卡着多少钱」，与归档闸门、/blocked 同问题，
 //   用无下界的累计余额（带当天 23:59:59 上界）。
 // - 生命周期按 bank_account_events 回放，不看 lifecycle_status 的当前值——过去某天的报表
@@ -27,7 +25,7 @@
 // 因此在这里另写一份，与 bankReport.NET_EXPR 同算法（只多了逐行取整到分）。
 
 const { dateKeyFromIso, shiftDateKey } = require("./dates");
-const { statusOf, LIFECYCLE, isPaymentGateway } = require("./bankLifecycle");
+const { statusOf, LIFECYCLE } = require("./bankLifecycle");
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -61,14 +59,13 @@ function localDayOfUtc(raw) {
 }
 
 /**
- * 本公司每个非 PG 户的生命周期时间线：{ initial, transitions: [{ day, stuck }] }，
+ * 本公司每个户的生命周期时间线：{ initial, transitions: [{ day, stuck }] }，
  * transitions 按发生顺序排列（同一天多次变更，最后一次说了算 = 「当天结束时」的状态）。
  */
 function loadTimelines(db, companyId) {
   const accounts = db
-    .prepare("SELECT id, lifecycle_status, account_kind FROM bank_accounts WHERE company_id = ?")
-    .all(companyId)
-    .filter((a) => !isPaymentGateway(a));
+    .prepare("SELECT id, lifecycle_status FROM bank_accounts WHERE company_id = ?")
+    .all(companyId);
   const timelines = new Map();
   if (!accounts.length) return timelines;
 

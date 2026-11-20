@@ -337,6 +337,13 @@ function migrate(database) {
         SET bank_branch = TRIM(CASE WHEN branch != '' AND branch IS NOT NULL THEN bank || ' ' || branch ELSE bank END)
         WHERE (bank_branch = '' OR bank_branch IS NULL) AND bank != ''
       `);
+      // PAPUA（2026-11-18）取消渠道类型：没有人头 / 幽灵 / PaymentGateway 之分，所有渠道
+      // 一视同仁、全部计入总余额（bankLifecycle.isCountedInTotals 已不看这一列）。列保留不删，
+      // 统一落成 nominee，免得老值被人误读。幂等。
+      database.exec(`
+        UPDATE bank_accounts SET account_kind = 'nominee'
+        WHERE account_kind IS NULL OR account_kind <> 'nominee'
+      `);
       // 生命周期状态归一化。lifecycle_status 已不在 PUT 白名单里（只能经 ban/unban/
       // archive/unarchive 改），这条是迁移侧的对位保险：手工改库或旧数据留下的枚举外
       // 值会被 lib/bankLifecycle 当成 archived（失败关闭），这里把它落到 banned，让它

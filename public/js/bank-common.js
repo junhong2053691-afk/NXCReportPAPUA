@@ -8,7 +8,6 @@
   "use strict";
 
   const LC = window.BankLifecycle;
-  const KIND_LABEL = { nominee: "人头", ghost: "幽灵", payment_gateway: "PaymentGateway" };
 
   function tr(s) {
     return typeof window.dashT === "function" ? window.dashT(s) : s;
@@ -208,23 +207,21 @@
     return "ok";
   }
 
-  // 银行资料（BSB / ACCOUNT）的展示与复制。支付渠道页用（交易页的渠道列表 2026-11-10 起不再显示）。
-  // PAPUA：PNG 没有 PayID，页面上不再显示 / 复制它（库里的 payid 列保留，不删数据）。BSB 保留——BSP 等
-  // PNG 银行的分行号也叫 BSB。
+  // 银行资料（ACCOUNT）的展示与复制。支付渠道页用（交易页的渠道列表 2026-11-10 起不再显示）。
+  // PAPUA：PNG 没有 PayID，页面上不再显示 / 复制它；2026-11-18 起分行号写进 BankBranch（如 BSP968），
+  // BSB 也不再显示 / 复制（库里的 payid / bsb 列保留，不删数据）。
   function bankInfoFields(b) {
     return [
-      ["BSB", b?.bsb],
       ["ACCOUNT", b?.account_number],
     ].filter(([, value]) => String(value ?? "").trim());
   }
-  // Copy info 固定五行（原版六行，2026-11-13；PAPUA 去掉 PAYID）：没填的保留标签、值留空，顺序永远一样，方便直接贴给对方。
-  // 页面上那块展示仍只列有值的 BSB / ACCOUNT（bankInfoFields）。
+  // Copy info 固定四行（原版六行，2026-11-13；PAPUA 去掉 PAYID、BSB）：没填的保留标签、值留空，顺序永远一样，方便直接贴给对方。
+  // 页面上那块展示仍只列有值的 ACCOUNT（bankInfoFields）。
   function bankCopyText(b) {
     const text = (v) => String(v ?? "").trim();
     return [
       ["BANK BRANCH", bankBranchOf(b)],
       ["NAME", b?.account_name],
-      ["BSB", b?.bsb],
       ["ACCOUNT", b?.account_number],
       ["REMARK", b?.note],
     ].map(([label, value]) => `${label} : ${text(value)}`.trimEnd()).join("\n");
@@ -262,7 +259,6 @@
   }
 
   window.BankCommon = {
-    KIND_LABEL,
     tr, esc, plainDisplayText, ledgerNameText, fmt, fmtMetric, parseNum,
     statusList, loadStatusOptions, parseStatus, statusLabel, statusClass, statusStyleAttr,
     bankBranchOf, tabLabel, bankPickerLabel, usableBanks, isBalanceExcluded, totalBalance,

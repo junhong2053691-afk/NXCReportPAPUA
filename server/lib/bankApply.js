@@ -23,7 +23,9 @@ const {
   systemActor,
 } = require("./auditLog");
 
-const ACCOUNT_KINDS = ["payment_gateway", "ghost", "nominee"];
+// PAPUA 2026-11-18 起不再区分渠道类型（原 payment_gateway / ghost / nominee）：新建一律 nominee，
+// 接口不再接受 account_kind，启动迁移把老数据也归成 nominee。
+const ACCOUNT_KINDS = ["nominee"];
 // 新公司默认的 C STATUS 选项。原版是 4 家澳洲公司的简称（EZ68 / PK7 / RX66 / AuX6）+ LH，
 // PAPUA 不预置：往来方由员工在 C STATUS 设置里自己加，或第一次「调钱」时自动存成选项。
 const C_STATUS_DEFAULTS = [];

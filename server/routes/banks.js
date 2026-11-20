@@ -11,8 +11,8 @@ const {
   statusOf,
   archiveBlockReason,
 } = require("../lib/bankLifecycle");
+const { BANK_BRANCH_ERROR, normalizeBankBranch, isValidBankBranch } = require("../lib/bankBranchFormat");
 const {
-  ACCOUNT_KINDS,
   listCStatusOptions,
   upsertCStatusOption,
   upsertCStatusOptions,
@@ -144,11 +144,6 @@ function requestReason(req, res) {
     res.status(error.status || 400).json({ error: error.message });
     return null;
   }
-}
-
-function normalizeKind(v) {
-  const k = String(v || "nominee").trim().toLowerCase();
-  return ACCOUNT_KINDS.includes(k) ? k : "nominee";
 }
 
 // 生命周期状态机：active ──封禁──> banned ──归档(闸门)──> archived
@@ -524,15 +519,15 @@ router.post("/", (req, res) => {
   const {
     bank_branch: bankBranchBody = "",
     account_name = "", bsb = "", account_number = "", payid = "", note = "",
-    account_kind = "nominee",
     reset_daily_balance = 0,
     alert_threshold = 0,
   } = req.body;
-  const bank_branch = String(bankBranchBody || req.body.bank || "").trim();
+  // PAPUA（2026-11-18）：BankBranch 必填，格式 = 银行代号 + 分行号（BSP968），见 lib/bankBranchFormat.js。
+  // 页面上已没有 PAYID / BSB 栏，接口仍接受这两个字段（老数据兼容）。account_kind 不再接受，一律 nominee。
+  const bank_branch = normalizeBankBranch(bankBranchBody || req.body.bank || "");
   const name = String(account_name || "").trim();
-  if (!bank_branch && !name && !account_number && !payid) {
-    // PAPUA 页面上没有 PAYID 栏（PNG 没有 PayID），提示里不再提它；接口仍接受 payid（老数据兼容）。
-    return res.status(400).json({ error: "请至少填写 BankBranch / NAME / 账号 之一" });
+  if (!isValidBankBranch(bank_branch)) {
+    return res.status(400).json({ error: BANK_BRANCH_ERROR });
   }
   const alertThreshold = normalizeAlertThreshold(alert_threshold);
   if (alertThreshold == null) {
@@ -542,7 +537,7 @@ router.post("/", (req, res) => {
   const maxOrder = db
     .prepare("SELECT COALESCE(MAX(sort_order), 0) AS m FROM bank_accounts WHERE company_id = ?")
     .get(cid).m;
-  const kind = normalizeKind(account_kind);
+  const kind = "nominee";
   const row = runAtomic(db, () => {
     const result = db
       .prepare(
@@ -553,7 +548,7 @@ router.post("/", (req, res) => {
          VALUES (?, ?, '', ?, ?, ?, ?, ?, 0, 1, ?, ?, 'active', ?, ?, ?, datetime('now'))`
       )
       .run(
-        cid, bank_branch, bank_branch, name, bsb.trim(), String(account_number).trim(),
+        cid, bank_branch, bank_branch, name, String(bsb || "").trim(), String(account_number).trim(),
         String(payid).trim(), reset_daily_balance ? 1 : 0, kind, String(note || "").trim(), maxOrder + 1,
         alertThreshold
       );
@@ -562,7 +557,7 @@ router.post("/", (req, res) => {
       companyId: cid,
       bankAccountId: saved.id,
       event: "created",
-      note: kind,
+      note: "",
       user: actor(req),
     });
     appendAuditEvent(db, {
@@ -630,17 +625,23 @@ router.put("/:id", (req, res) => {
   //
   // active（原「使用中」）2026-11-09 起取消，由实时收款取代、不用的户直接封禁，所以也不在
   // 白名单里：没有任何读者，留着唯一的作用是让一个旧标签页发 {active:0} 顺手清掉实时收款。
+  //
+  // account_kind 2026-11-18 起不在白名单（PAPUA 取消渠道类型，一律 nominee），旧标签页发来也忽略。
   const allowed = [
     "bank_branch", "account_name", "bsb", "account_number", "payid", "balance",
-    "reset_daily_balance", "note", "sort_order", "account_kind",
+    "reset_daily_balance", "note", "sort_order",
     "alert_threshold",
   ];
+  if (req.body.bank_branch !== undefined) {
+    const normalized = normalizeBankBranch(req.body.bank_branch);
+    if (!isValidBankBranch(normalized)) return res.status(400).json({ error: BANK_BRANCH_ERROR });
+    req.body.bank_branch = normalized;
+  }
   const sets = [];
   const vals = [];
   for (const key of allowed) {
     if (req.body[key] !== undefined) {
       let v = req.body[key];
-      if (key === "account_kind") v = normalizeKind(v);
       if (key === "reset_daily_balance") v = v ? 1 : 0;
       if (key === "alert_threshold") {
         v = normalizeAlertThreshold(v);

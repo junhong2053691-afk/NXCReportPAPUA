@@ -1465,10 +1465,9 @@ window.BankLifecycle = Object.freeze({
   isBanned: function (account) { return window.BankLifecycle.statusOf(account) === "banned"; },
   isArchived: function (account) { return window.BankLifecycle.statusOf(account) === "archived"; },
   isUsableForEntry: function (account) { return window.BankLifecycle.isOperating(account); },
-  // 与后端 bankReport 的汇总口径同源：PG 的钱不是自有资金，不计合计。
+  // 与后端 bankReport 的汇总口径同源。PAPUA 2026-11-18 取消渠道类型（原来排除 PG），运营中就计入。
   isCountedInTotals: function (account) {
-    if (!window.BankLifecycle.isOperating(account)) return false;
-    return String(account.account_kind || "nominee") !== "payment_gateway";
+    return window.BankLifecycle.isOperating(account);
   },
 });
 
