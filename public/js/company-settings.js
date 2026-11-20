@@ -98,6 +98,10 @@
         '<label class="export-check"><input type="checkbox" data-f="enabled" ' +
         (co.enabled ? "checked" : "") +
         "> 启用同步</label>" +
+        '<label class="export-check"><input type="checkbox" data-f="platform_writeback" ' +
+        (co.platform_writeback ? "checked" : "") +
+        "> 平台待审单直连</label>" +
+        '<small class="form-hint">开启后客户一建单就进接单区；在接单区审批时先同步到盘方（标成完成，充值会给会员上分）。需要 API Key 勾选 /transactions/update。</small>' +
         '<div class="form-group"><label>Telegram Bot Token</label><input data-f="telegram_bot_token" type="password"' + NO_FILL_SECRET + ' placeholder="' +
         (co.telegram_bot_token_set
           ? "已保存 " + esc(co.telegram_bot_token_masked) + "，留空则保持不变"
@@ -136,6 +140,20 @@
         .find((input) => !input.value.trim() && !(input.dataset.f === "access_token" && co.access_token_set));
       missing?.focus();
       return;
+    }
+    if (body.platform_writeback && !credsComplete(body, co)) {
+      setMessage(hint, "开启平台待审单直连前请填写完整 API URL、Access ID 和 Token", "error");
+      return;
+    }
+    if (body.platform_writeback && !co.platform_writeback) {
+      const ok = await showConfirmDialog({
+        title: "开启平台待审单直连",
+        message:
+          "开启后，「" + body.name + "」在接单区审批的平台待审单会直接在盘方标成完成：充值单会给会员钱包上分，且盘方不能撤销。\n请先确认 API Key 已勾选 /transactions/update。",
+        confirmLabel: "保存并开启",
+        tone: "warning",
+      });
+      if (!ok) return;
     }
     if (body.enabled && !co.enabled) {
       const ok = await showConfirmDialog({

@@ -430,6 +430,37 @@ async function fetchTransactionsInRange(startKey, endKey, cfg, opts = {}) {
   );
 }
 
+// 平台待审单直连（lib/platformPending.js）：快线额外拉 status=PENDING 的单，**只进接单区、不进
+// transactions 表**——transactions 喂所有报表，待审单进去就会把没到账的钱算成充值。
+// 窗口从昨天 00:00 到今天 23:59：跨午夜还没审的单也要在。
+const PLATFORM_PENDING_MAX_PAGES = 30;
+
+async function syncPlatformPending(db, companyId) {
+  const { isWritebackEnabled, reconcileVanishedPending } = require("../lib/platformPending");
+  if (!isWritebackEnabled(db, companyId)) return null;
+  const today = todayKey();
+  const res = await fetchAllPages(
+    "/transactions/getAllTransactions",
+    { status: "PENDING", sDate: shiftDateKey(today, -1) + " 00:00:00", eDate: today + " 23:59:59" },
+    (data) => data.transactions || data.list || data.records || [],
+    { companyId, maxPages: PLATFORM_PENDING_MAX_PAGES, delayMs: 40, returnMeta: true }
+  );
+  const mapped = (res.rows || [])
+    .map(mapTransaction)
+    .filter((t) => t && t.id && (t.type === "DEPOSIT" || t.type === "WITHDRAW"))
+    // 盘方按 status=PENDING 筛过，这里再钉一次：万一回来别的状态，也绝不当待审入队。
+    .filter((t) => String(t.status || "").toUpperCase() === "PENDING");
+  const { enqueuePendingTx } = require("../lib/bankApply");
+  const added = enqueuePendingTx(db, companyId, mapped);
+  // 列表没拉完整（页数超上限）时不判断「谁不见了」，否则会把没拉到的单误当成已处理去补查。
+  const complete = Number(res.totalPage || 1) <= PLATFORM_PENDING_MAX_PAGES;
+  let reconciled = null;
+  if (complete) reconciled = await reconcileVanishedPending(db, companyId, mapped.map((t) => t.id));
+  else console.warn("[sync]", companyId, "platform pending TRUNCATED: totalPage", res.totalPage);
+  if (added) console.log("[sync]", companyId, "platform pending new:", added);
+  return { seen: mapped.length, added, reconciled };
+}
+
 function quickTransactionWindow() {
   const today = todayKey();
   // Always pull the full Sydney calendar day. Incremental watermarks miss earlier
@@ -959,6 +990,16 @@ async function runSyncInner(opts = {}) {
     customerIds = txResult.customerIds;
     console.log("[sync] transactions saved:", transactions);
 
+    // 平台待审单直连：放在 COMPLETED 之后，同一轮里刚完成的单先被标成 COMPLETED。
+    // 失败只告警：待审单是加速，拉不到时 COMPLETED 那条路照样会把单送进接单区。
+    if (quick && lane === "fast") {
+      try {
+        await syncPlatformPending(db, companyId);
+      } catch (e) {
+        console.warn("[sync]", companyId, "platform pending:", e.message);
+      }
+    }
+
     if (quick) {
       // Tail users (newest registrations) every tick on the slow lane; on the fast lane
       // only periodically, so most fast ticks stay pure deposit/withdraw (~1-2s).
@@ -1169,6 +1210,7 @@ module.exports = {
   runSync,
   syncUsers,
   syncTransactions,
+  syncPlatformPending,
   enrichCustomersFromTransactions,
   enrichCustomersFromIds,
   readSyncState,

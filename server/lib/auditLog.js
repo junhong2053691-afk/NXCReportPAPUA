@@ -40,7 +40,7 @@ const PENDING_FIELDS = [
   "id", "company_id", "tx_id", "tx_type", "amount", "username", "name",
   "tx_time", "state", "bank_account_id", "approve_mode", "c_status",
   "approved_entry_time", "approved_at", "approved_by", "decided_at", "decided_by",
-  "created_at",
+  "created_at", "platform_status",
 ];
 
 const TRANSACTION_AUDIT_FIELDS = [

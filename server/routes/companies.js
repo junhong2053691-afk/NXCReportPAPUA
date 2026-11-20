@@ -219,6 +219,10 @@ router.put("/:id", requireAdmin, requireCompanyParamAccess, (req, res) => {
   if (enabling && (!creds.api_url || !creds.access_id || !creds.access_token)) {
     return res.status(400).json({ error: "启用同步前请填写完整 API URL、Access ID 和 Token" });
   }
+  const writebackOn = body.platform_writeback === true || body.platform_writeback === 1;
+  if (writebackOn && (!creds.api_url || !creds.access_id || !creds.access_token)) {
+    return res.status(400).json({ error: "开启平台待审单直连前请填写完整 API URL、Access ID 和 Token" });
+  }
   if (body.telegram_chat_ids !== undefined) {
     const bad = parseChatIds(body.telegram_chat_ids).filter((v) => !isValidChatId(v));
     if (bad.length) {
@@ -232,6 +236,7 @@ router.put("/:id", requireAdmin, requireCompanyParamAccess, (req, res) => {
     access_id: body.access_id,
     access_token: body.access_token,
     merchant_id: body.merchant_id,
+    platform_writeback: body.platform_writeback,
     enabled: body.enabled,
     sort_order: body.sort_order,
     telegram_bot_token: body.telegram_bot_token,

@@ -22,6 +22,8 @@ function rowToPublic(row) {
     access_id: row.access_id || "",
     // merchantId 不是机密（和 access_id 一样明文回填）。
     merchant_id: row.merchant_id || "",
+    // 平台待审单直连：拉 PENDING 单 + 审批回写 /transactions/update（lib/platformPending.js）。
+    platform_writeback: Boolean(row.platform_writeback),
     access_token_set: Boolean(row.access_token),
     access_token_masked: maskToken(row.access_token),
     enabled: Boolean(row.enabled),
@@ -103,16 +105,22 @@ function upsertCompany(db, data) {
     data.telegram_chat_ids != null ? data.telegram_chat_ids : existing?.telegram_chat_ids || "";
   // merchant_id 是普通字段：没传（undefined / null）保持原值，传空串就是清空。
   const merchantId = data.merchant_id != null ? data.merchant_id : existing?.merchant_id || "";
+  // 同 enabled：只认明确的 true/false/1/0，没传保持原值。
+  let writeback;
+  if (data.platform_writeback === false || data.platform_writeback === 0) writeback = 0;
+  else if (data.platform_writeback === true || data.platform_writeback === 1) writeback = 1;
+  else writeback = existing ? Number(existing.platform_writeback || 0) : 0;
   db.prepare(
     `INSERT INTO companies
-       (id, name, api_url, access_id, access_token, merchant_id, enabled, sort_order,
+       (id, name, api_url, access_id, access_token, merchant_id, platform_writeback, enabled, sort_order,
         telegram_bot_token, telegram_chat_ids, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))
      ON CONFLICT(id) DO UPDATE SET
        name = excluded.name,
        api_url = excluded.api_url,
        access_id = excluded.access_id,
        merchant_id = excluded.merchant_id,
+       platform_writeback = excluded.platform_writeback,
        access_token = CASE WHEN excluded.access_token != '' THEN excluded.access_token ELSE companies.access_token END,
        enabled = excluded.enabled,
        sort_order = excluded.sort_order,
@@ -126,6 +134,7 @@ function upsertCompany(db, data) {
     String(data.access_id || "").trim(),
     String(token || "").trim(),
     String(merchantId || "").trim(),
+    writeback,
     enabled,
     sortOrder,
     String(tgToken || "").trim(),

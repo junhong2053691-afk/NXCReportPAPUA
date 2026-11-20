@@ -436,8 +436,8 @@ function settleSplitPendingAfterRestore(db, companyId, txId, actorName, entryTim
   return "pending";
 }
 
-// 按已付金额结单（CONTEXT.md「拆分调钱」）：已付 > 0、原因必填，关单、不补任何流水。
-function closePendingShort(db, companyId, txId, actor, reason) {
+// 按已付结单的只读预检。拆出来的理由同 prepareApproval：回写盘方之前先确认本地能结单。
+function prepareCloseShort(db, companyId, txId, reason) {
   const why = String(reason || "").trim();
   if (!why) throw Object.assign(new Error("请填写结单原因"), { status: 400 });
   const pending = db
@@ -448,6 +448,12 @@ function closePendingShort(db, companyId, txId, actor, reason) {
   if (paid <= 0) {
     throw Object.assign(new Error("这张单还没付过钱，不能按已付结单；不处理请用跳过"), { status: 400 });
   }
+  return { pending, paid, why };
+}
+
+// 按已付金额结单（CONTEXT.md「拆分调钱」）：已付 > 0、原因必填，关单、不补任何流水。
+function closePendingShort(db, companyId, txId, actor, reason) {
+  const { pending, paid, why } = prepareCloseShort(db, companyId, txId, reason);
   const by = actorUsername(actor);
   return runAtomic(db, () => {
     const { bankAccountId, cStatus } = splitSummaryForTx(db, companyId, txId);
@@ -479,18 +485,84 @@ function closePendingShort(db, companyId, txId, actor, reason) {
   });
 }
 
+// platform_status 跟着平台单的 status 走（lib/platformPending.js）：
+// - COMPLETED（或没有 status 的老调用）照旧入队，并把已在队里的单标成 COMPLETED——
+//   平台待审时就进队的单，后来在盘方后台被人直接审掉了，靠这一步知道不用再回写；
+// - PENDING 只在「平台待审单直连」开着时由快线送进来，入队标 PENDING，已在队里的不动
+//   （绝不把已完成的单降回待审）；
+// - REJECTED / CANCELLED 等不入队：盘方没收到钱 / 没出钱的单不该出现在接单区。
+// 平台待审时就进了接单区、在这里被跳过（之后过期 / 被删），后来却在盘方完成了的单：盘方已经给会员
+// 上分 / 出款，本地却停在 skipped / expired / deleted，永远不会再进接单区——钱就漏记了。所以盘方一完成，
+// 只要本地还没入过账（bank_balance_log 没有它），就放回待处理并留系统审计。
+// 只认 platform_status = 'PENDING' 的行：开关关着时进队的单本来就是已完成，跳过它是员工的决定，不翻出来。
+function reopenPlatformCompletedPending(db, companyId, txId) {
+  const row = db
+    .prepare(
+      `SELECT * FROM bank_tx_pending
+       WHERE company_id = ? AND tx_id = ? AND platform_status = 'PENDING' AND state IN ('skipped', 'expired', 'deleted')`
+    )
+    .get(companyId, txId);
+  if (!row) return null;
+  if (db.prepare("SELECT 1 FROM bank_balance_log WHERE tx_id = ?").get(txId)) return null;
+  return runAtomic(db, () => {
+    db.prepare(
+      `UPDATE bank_tx_pending
+       SET state = 'pending', platform_status = 'COMPLETED', decided_at = NULL, decided_by = '',
+           bank_account_id = 0, approve_mode = '', c_status = ''
+       WHERE id = ?`
+    ).run(row.id);
+    const saved = db.prepare("SELECT * FROM bank_tx_pending WHERE id = ?").get(row.id);
+    appendAuditEvent(db, {
+      companyId,
+      action: "pending.restored",
+      source: "system",
+      actor: systemActor("平台待审单同步"),
+      summary: `平台单 ${row.tx_id} 已在平台上完成（之前在接单区是 ${row.state}），放回待处理`,
+      reason: "平台状态 COMPLETED，本地未入账",
+      before: pickFields(row, PENDING_FIELDS),
+      after: pickFields(saved, PENDING_FIELDS),
+      metadata: { automatic: true, platform_status: "COMPLETED", previous_state: row.state },
+      refs: pendingRefs(saved),
+      dedupeKey: `system:platform_completed_reopen:${row.id}`,
+    });
+    return saved;
+  });
+}
+
 function enqueuePendingTx(db, companyId, mappedTxs) {
   if (!mappedTxs?.length) return 0;
   const ins = db.prepare(
     `INSERT OR IGNORE INTO bank_tx_pending
-      (company_id, tx_id, tx_type, amount, username, name, tx_time, state)
-     VALUES (?, ?, ?, ?, ?, ?, ?, 'pending')`
+      (company_id, tx_id, tx_type, amount, username, name, tx_time, state, platform_status)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)`
   );
+  const markCompleted = db.prepare(
+    `UPDATE bank_tx_pending SET platform_status = 'COMPLETED'
+     WHERE company_id = ? AND tx_id = ? AND platform_status <> 'COMPLETED'`
+  );
+  // 待审时入队记的是当时的金额；盘方审的时候可能改过。还在待处理、没付过钱的单换成完成时的金额，
+  // 和 transactions / 报表用同一个数。付过一部分的不动（改了会让已付 / 还差错乱），由人核对。
+  const earlyPending = db.prepare(
+    `SELECT amount FROM bank_tx_pending
+     WHERE company_id = ? AND tx_id = ? AND state = 'pending' AND platform_status = 'PENDING'`
+  );
+  const refreshAmount = db.prepare("UPDATE bank_tx_pending SET amount = ? WHERE company_id = ? AND tx_id = ?");
   let n = 0;
   for (const t of mappedTxs) {
     if (!t?.id) continue;
     const typ = String(t.type || "").toUpperCase();
     if (typ !== "DEPOSIT" && typ !== "WITHDRAW") continue;
+    const platformStatus = String(t.status || "").trim().toUpperCase() || "COMPLETED";
+    if (platformStatus !== "COMPLETED" && platformStatus !== "PENDING") continue;
+    if (platformStatus === "COMPLETED") {
+      reopenPlatformCompletedPending(db, companyId, t.id);
+      // 只有「平台待审时就进队、还在待处理」的单才可能金额过时；只对它们查已付（大多数单一条 SQL 就过）。
+      const early = earlyPending.get(companyId, t.id);
+      if (early && cents(early.amount) !== cents(t.amount) && paidCentsForTx(db, companyId, t.id) === 0) {
+        refreshAmount.run(money(t.amount), companyId, t.id);
+      }
+      markCompleted.run(companyId, t.id);
+    }
     const logged = db.prepare("SELECT 1 FROM bank_balance_log WHERE tx_id = ?").get(t.id);
     if (logged) continue;
     const txTime = normalizeSqlDateTime(t.created_at) || nowSql();
@@ -501,7 +573,8 @@ function enqueuePendingTx(db, companyId, mappedTxs) {
       money(t.amount),
       t.username || "",
       cleanLedgerName(t.name),
-      txTime
+      txTime,
+      platformStatus
     );
     if (info.changes) n += 1;
   }
@@ -578,7 +651,10 @@ function listSkippedPendingTx(db, companyId, limit = 100, dateKey = todayKey()) 
     .all(companyId, ...skippedDayParams(dateKey), Math.min(300, Math.max(1, Number(limit || 100))));
 }
 
-function approvePendingTx(db, companyId, txId, body, actor) {
+// 审批前的全部校验（只读，不写库）。拆出来是为了平台回写（lib/platformPending.js）：
+// 先确认本地能审批，再去盘方标完成，最后才写账——顺序反了会出现「盘方给会员加了钱、本地审批却被拒」。
+// approvePendingTx 自己也从这里开始，所以两边的校验永远是同一份。
+function prepareApproval(db, companyId, txId, body) {
   const pending = db
     .prepare("SELECT * FROM bank_tx_pending WHERE company_id = ? AND tx_id = ? AND state = 'pending'")
     .get(companyId, txId);
@@ -586,7 +662,6 @@ function approvePendingTx(db, companyId, txId, body, actor) {
 
   const mode = String(body.mode || "bank");
   const remark = String(body.remark || "").trim();
-  const approvedBy = actorUsername(actor);
   // 付过一部分的单（CONTEXT.md「拆分调钱」）只能继续拆分：别的审批方式都按全额落账，会多付。
   const paidCents = pending.tx_type === "WITHDRAW" ? paidCentsForTx(db, companyId, pending.tx_id) : 0;
   if (paidCents > 0 && mode !== "help_split") {
@@ -662,6 +737,41 @@ function approvePendingTx(db, companyId, txId, body, actor) {
       );
     }
   }
+
+  // 调钱 / 本户两种模式的户口与 C STATUS 预检。与下面 runAtomic 里的检查同条件（那边照旧再查一遍）；
+  // 放在这里是为了在回写盘方之前就把填错的单挡下来。
+  if (mode === "help") {
+    if (pending.tx_type !== "WITHDRAW") {
+      throw Object.assign(new Error("只有 withdraw 平台单可以调钱"), { status: 400 });
+    }
+    const cStatus = String(body.c_status || "").trim();
+    if (!cStatus) throw Object.assign(new Error("调钱请填写 C STATUS"), { status: 400 });
+    assertNotSelfCStatus(db, companyId, cStatus);
+    const helpBankId = body.bank_account_id ? Number(body.bank_account_id) : 0;
+    if (helpBankId) {
+      const bank = db
+        .prepare(`SELECT id FROM bank_accounts WHERE id = ? AND company_id = ? AND ${SQL_OPERATING}`)
+        .get(helpBankId, companyId);
+      if (!bank) throw Object.assign(new Error("银行账户无效、已封禁或已归档"), { status: 400 });
+    }
+  } else if (mode !== "help_split" && mode !== "redeposit") {
+    const bankId = Number(body.bank_account_id);
+    if (!bankId) throw Object.assign(new Error("请选择银行账户"), { status: 400 });
+    const bank = db
+      .prepare(`SELECT id FROM bank_accounts WHERE id = ? AND company_id = ? AND ${SQL_OPERATING}`)
+      .get(bankId, companyId);
+    if (!bank) throw Object.assign(new Error("银行账户无效、已封禁或已归档"), { status: 400 });
+  }
+
+  // 这次审批会不会把单关掉：拆分调钱只有付满那一批才关，别的模式一次关。
+  const closes = mode === "help_split" ? paidCents + splitBatchCents >= cents(pending.amount) : true;
+  return { pending, mode, remark, paidCents, entryTime, splitRows, splitSelfRows, splitBatchCents, closes };
+}
+
+function approvePendingTx(db, companyId, txId, body, actor) {
+  const { pending, mode, remark, paidCents, entryTime, splitRows, splitSelfRows, splitBatchCents } =
+    prepareApproval(db, companyId, txId, body);
+  const approvedBy = actorUsername(actor);
 
   const finishAudit = (ledgers, modeName, transferGroupId = "") => {
     const saved = db.prepare("SELECT * FROM bank_tx_pending WHERE id=?").get(pending.id);
@@ -1414,7 +1524,10 @@ module.exports = {
   pendingLedgerEntryTime,
   listPendingTx,
   listSkippedPendingTx,
+  reopenPlatformCompletedPending,
+  prepareApproval,
   approvePendingTx,
+  prepareCloseShort,
   closePendingShort,
   paidAmountForTx,
   splitPendingForRow,

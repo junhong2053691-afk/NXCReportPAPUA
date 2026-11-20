@@ -21,6 +21,7 @@ function db() {
       tx_type TEXT NOT NULL DEFAULT '', amount REAL NOT NULL DEFAULT 0,
       username TEXT NOT NULL DEFAULT '', name TEXT NOT NULL DEFAULT '',
       tx_time TEXT NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT 'pending',
+      platform_status TEXT NOT NULL DEFAULT '',
       UNIQUE(company_id, tx_id)
     );
     CREATE TABLE bank_balance_log (

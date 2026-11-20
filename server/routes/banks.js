@@ -20,7 +20,9 @@ const {
   enqueuePendingTx,
   listPendingTx,
   listSkippedPendingTx,
+  prepareApproval,
   approvePendingTx,
+  prepareCloseShort,
   closePendingShort,
   splitPendingForRow,
   settleSplitPendingAfterRestore,
@@ -52,6 +54,14 @@ const { listCompaniesForUser, hasCompanyAccess } = require("../lib/userAccess");
 const { setLiveReceiving } = require("../lib/bankLiveReceiving");
 const { crossCompanyPending } = require("../lib/crossCompanyPending");
 const { appealDeposits } = require("../lib/appealExport");
+const {
+  needsPlatformWriteback,
+  platformApprovalProblem,
+  completeOnPlatform,
+  isPlatformWritebackInflight,
+} = require("../lib/platformPending");
+
+const WRITEBACK_INFLIGHT_MSG = "这张单正在提交到平台审批，请等它完成再操作";
 const { requireAdmin } = require("../middleware");
 const {
   BANK_ACCOUNT_FIELDS,
@@ -379,21 +389,63 @@ router.get("/pending-tx/skipped", (req, res) => {
   res.json({ rows, count: rows.length });
 });
 
-router.post("/pending-tx/:txId/approve", (req, res) => {
+function actorName(actor) {
+  return String((actor && (actor.username || actor.name)) || "").trim();
+}
+
+// 平台待审单直连（lib/platformPending.js）：顺序固定为「本地预检 → 盘方标完成 → 本地写账」。
+// 盘方确认之前本地一分钱不入账；盘方确认之后本地写账失败（极少见：两次之间户口被封了），
+// 平台状态已记成 COMPLETED，员工改好再点审批就只写本地、不再回写。
+router.post("/pending-tx/:txId/approve", async (req, res) => {
   try {
-    const result = approvePendingTx(getDb(), companyId(req), req.params.txId, req.body || {}, actorFromRequest(req));
-    res.json(result);
+    const db = getDb();
+    const cid = companyId(req);
+    const body = req.body || {};
+    const actor = actorFromRequest(req);
+    const plan = prepareApproval(db, cid, req.params.txId, body);
+    const problem = platformApprovalProblem(db, cid, plan.pending);
+    if (problem) return res.status(409).json({ error: problem });
+    // 拆分调钱第一批就回写：我方开始付钱了，盘方单要锁住，免得中途被客户取消 / 被驳回退款
+    // （那样钱付出去了、会员钱包里的钱也回来了）。之后的批次平台已是 COMPLETED，不再回写。
+    const platform = needsPlatformWriteback(db, cid, plan.pending)
+      ? await completeOnPlatform(db, cid, plan.pending, actorName(actor))
+      : null;
+    let result;
+    try {
+      result = approvePendingTx(db, cid, req.params.txId, body, actor);
+    } catch (e) {
+      if (platform) e.message = `平台已标记完成，但本地入账失败：${e.message}。改好后重新审批即可（不会再回写平台）`;
+      throw e;
+    }
+    res.json(platform ? { ...result, platform_status: platform.status, platform_via: platform.via } : result);
   } catch (e) {
     res.status(e.status || 500).json({ error: e.message });
   }
 });
 
 // 按已付金额结单（CONTEXT.md「拆分调钱」）：付了一部分、剩下的不付了。原因必填。
-router.post("/pending-tx/:txId/close-short", (req, res) => {
+// 平台上还是待审的单，结单前同样先回写 COMPLETED（客户已经收到钱了）；平台已驳回 / 取消的照样能结单
+// ——钱已经付出去一部分，本地账必须能关掉。
+router.post("/pending-tx/:txId/close-short", async (req, res) => {
   try {
+    const db = getDb();
+    const cid = companyId(req);
+    const actor = actorFromRequest(req);
     const reason = requireReason(req.body);
-    const row = closePendingShort(getDb(), companyId(req), req.params.txId, actorFromRequest(req), reason);
-    res.json({ row });
+    const { pending } = prepareCloseShort(db, cid, req.params.txId, reason);
+    const problem = platformApprovalProblem(db, cid, pending, { allowClosed: true });
+    if (problem) return res.status(409).json({ error: problem });
+    const platform = needsPlatformWriteback(db, cid, pending)
+      ? await completeOnPlatform(db, cid, pending, actorName(actor))
+      : null;
+    let row;
+    try {
+      row = closePendingShort(db, cid, req.params.txId, actor, reason);
+    } catch (e) {
+      if (platform) e.message = `平台已标记完成，但本地结单失败：${e.message}。改好后重试即可（不会再回写平台）`;
+      throw e;
+    }
+    res.json(platform ? { row, platform_status: platform.status, platform_via: platform.via } : { row });
   } catch (e) {
     res.status(e.status || 500).json({ error: e.message });
   }
@@ -401,6 +453,9 @@ router.post("/pending-tx/:txId/close-short", (req, res) => {
 
 router.post("/pending-tx/:txId/skip", (req, res) => {
   try {
+    if (isPlatformWritebackInflight(companyId(req), req.params.txId)) {
+      return res.status(409).json({ error: WRITEBACK_INFLIGHT_MSG });
+    }
     const reason = requireReason(req.body);
     const row = skipPendingTx(getDb(), companyId(req), req.params.txId, actorFromRequest(req), reason);
     res.json({ row });
@@ -421,6 +476,9 @@ router.post("/pending-tx/:txId/restore", (req, res) => {
 
 router.delete("/pending-tx/:txId/skipped", (req, res) => {
   try {
+    if (isPlatformWritebackInflight(companyId(req), req.params.txId)) {
+      return res.status(409).json({ error: WRITEBACK_INFLIGHT_MSG });
+    }
     const reason = requireReason(req.body);
     const row = deleteSkippedPendingTx(getDb(), companyId(req), req.params.txId, actorFromRequest(req), reason);
     res.json({ row });

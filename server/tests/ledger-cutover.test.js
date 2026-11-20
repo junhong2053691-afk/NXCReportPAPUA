@@ -38,6 +38,7 @@ function cutoverDb() {
       decided_at TEXT,
       decided_by TEXT NOT NULL DEFAULT '',
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      platform_status TEXT NOT NULL DEFAULT '',
       UNIQUE(company_id, tx_id)
     );
     CREATE TABLE bank_balance_log (

@@ -25,9 +25,28 @@
 >   凭证在 Wallet Backoffice → Manage API 生成并加 IP 白名单。文档把 **`merchantId` 列为必填**：存在
 >   `companies.merchant_id`（2026-11-18 加，「公司 / API」页可填，只能是数字、可留空），留空就不发——原版不发也能用。
 >   `services/platform.js`、测试连接、`scripts/check-api-access.js` 三处都是「填了才发」。测试 `merchant-id.test.js`。
->   文档另有：`getAllTransactions` 的 `status` 参数（外部 API **默认只回 `COMPLETED`**，传 `PENDING` 才拿得到待审单）、
->   `/transactions/update`（把 DEPOSIT / WITHDRAW 标成 `COMPLETED` / `REJECTED`，已处理的不能再改，充值 COMPLETED 会给会员钱包加钱）。
->   这两个**还没接**。
+> - **平台待审单直连（2026-11-18，`lib/platformPending.js`）**：公司开关 `companies.platform_writeback`（「公司 / API」页，
+>   默认关；关着时一切照旧、一个盘方请求都不多发）。开了之后：
+>   - 快线在 COMPLETED 之后再拉 `status=PENDING` 的单（`sync.js` 的 `syncPlatformPending`，昨天 00:00 到今天 23:59），
+>     **只进 `bank_tx_pending`，绝不进 `transactions`**（那张表喂报表，待审单进去就把没到账的钱算成充值）。
+>     外部 API 不传 status 时**只回 `COMPLETED`**——原版的接单区因此总比盘方慢一步。
+>   - `bank_tx_pending.platform_status`：`PENDING` / `COMPLETED` / `REJECTED` / `CANCELLED`，空串 = 老数据（等同已完成）。
+>     COMPLETED 那条路进来的单会把已在队里的升级成 COMPLETED，**绝不降级**；驳回 / 取消的不入队。
+>     本地还标着待审、但不在这一轮 PENDING 列表里的，按单号补查（每轮 ≤10 张、同一张 60 秒一次，
+>     下单早于拉取窗口的 10 分钟一次）；盘方驳回 / 取消且没付过钱的**系统自动跳过**（审计 `pending.skipped`、source system）。
+>     **反过来**：平台待审时进队、在接单区被跳过 / 过期 / 删掉，后来却在盘方完成的单，只要 `bank_balance_log` 没有它
+>     就**放回待处理**（`reopenPlatformCompletedPending`，审计 `pending.restored` source system）——否则盘方上了分、
+>     本地永远漏记。完成时金额变了的、还没付过钱的待审单换成完成金额。
+>   - 审批 / 按已付结单：顺序固定「`prepareApproval` / `prepareCloseShort` 只读预检 → `completeOnPlatform`
+>     调 `/transactions/update` 标 COMPLETED → 本地写账」。**盘方确认前本地一分钱不入账**；
+>     盘方回错或结果不明（超时）就按单号查真实状态再决定（已完成照常入账、驳回 / 取消 409、仍待审 502 可重试——
+>     盘方「已处理的单不能再改」，重试不会重复上分）。**拆分调钱第一批就回写**，把盘方单锁住，免得付了一半
+>     被客户取消 / 被驳回退款。回写进行中同一张单**不许跳过 / 删除**（409）。
+>     盘方已驳回 / 取消的单任何时候都不许审批（按已付结单可以，钱已付出去一部分）。
+>     直连**关掉后**，队里平台仍是 PENDING 的单审批 / 结单一律 409（要先去盘方后台审），绝不只记本地账。
+>   - 回写用 `platform.js` 的 `apiCallOnce`（只打一次、不自动重试、结果分 denied / rejected / unknown），
+>     **不能用 `apiCall`**：它对非 SUCCESS 退避重试 4 次。网络请求一律在 `runAtomic` 之外。
+>   - 跳过**不会**驳回盘方的单（平台上它一直待审，要人去盘方后台驳回）。测试 `platform-pending.test.js`。
 > - 下文提到的生产机、`deploy/`、`DEPLOY.md`、`config.prod.json` 都是**原版 NXC Report 的**。
 >   PAPUA 上线前另定服务器与路径，**别照着把 PAPUA 部署到原版那台机器**（`/opt/trader-dashboard`、
 >   `/var/lib/trader-dashboard`、R2 桶名都会撞）。

@@ -144,6 +144,47 @@ async function apiCall(module, extra = {}, attempt = 1, companyId) {
   return json.data || json;
 }
 
+/**
+ * 只打一次、不自动重试的盘方调用——给会改盘方数据的接口（/transactions/update）和
+ * 回写前后的状态核对用。apiCall 遇到非 SUCCESS 会退避重试 4 次，对写接口不合适：
+ * 第一次其实成功了、只是回包丢了，重试只会撞上「已处理」再白等几秒。
+ *
+ * 结果一律返回、不抛（凭证缺失这种编程错误除外）：
+ *   { ok: true, data }                       盘方回 SUCCESS
+ *   { ok: false, kind: "denied",  message }  凭证 / IP 白名单 / 没开通模块
+ *   { ok: false, kind: "rejected", message } 盘方明确回了非 SUCCESS（业务拒绝）
+ *   { ok: false, kind: "unknown", message }  网络错误 / 超时 / 回包不是 JSON——**结果不明**，
+ *                                            请求可能已经生效，调用方必须先查状态再决定
+ */
+async function apiCallOnce(module, extra = {}, companyId, opts = {}) {
+  if (!companyId) throw new Error("companyId required");
+  const { form, apiUrl } = buildFormData(companyId, module, extra);
+  const timeoutMs = Number(opts.timeoutMs || loadCfg().apiTimeoutMs || 25000);
+  let text;
+  try {
+    const res = await fetch(apiUrl, {
+      method: "POST",
+      body: form,
+      redirect: "error",
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    text = await res.text();
+  } catch (e) {
+    const timedOut = e && (e.name === "TimeoutError" || e.name === "AbortError");
+    return { ok: false, kind: "unknown", message: timedOut ? "timeout after " + timeoutMs + "ms" : e.message || String(e) };
+  }
+  let json;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    return { ok: false, kind: "unknown", message: "invalid JSON response" };
+  }
+  if (json.status === "SUCCESS") return { ok: true, data: json.data || json };
+  const msg =
+    (json.data && (json.data.message || json.data.msg)) || json.message || json.msg || json.status || "API error";
+  return { ok: false, kind: isAccessDenied(msg) ? "denied" : "rejected", message: String(msg) };
+}
+
 async function fetchAllPages(module, extra = {}, pickRows, opts = {}) {
   const c = loadCfg();
   const companyId = opts.companyId || extra.companyId;
@@ -182,4 +223,4 @@ async function fetchAllPages(module, extra = {}, pickRows, opts = {}) {
   return all;
 }
 
-module.exports = { loadCfg, platformCfg, apiCall, fetchAllPages, isAccessDenied };
+module.exports = { loadCfg, platformCfg, apiCall, apiCallOnce, fetchAllPages, isAccessDenied };

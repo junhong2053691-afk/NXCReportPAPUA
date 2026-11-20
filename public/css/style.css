@@ -5438,6 +5438,11 @@ body.tr-drawer-open { overflow: hidden; }
 .pend-row-gone td { opacity: .5; }
 .pend-row-gone td:last-child { opacity: 1; }
 .pend-gone-note { display: inline-block; margin-right: 6px; color: var(--orange); font-size: var(--text-2xs); font-weight: var(--weight-bold); }
+/* 平台待审单直连：接单区 / 已跳过 类型格下面的平台状态小标（bank-ledger.js 的 platformBadgeHtml） */
+.pend-platform { display: block; width: max-content; margin-top: 2px; padding: 0 6px; border-radius: 999px; font-size: var(--text-2xs); font-weight: var(--weight-bold); line-height: 1.6; white-space: nowrap; }
+.pend-platform[hidden] { display: none; }
+.pend-platform-warn { color: var(--orange); background: var(--orange-soft); }
+.pend-platform-bad { color: var(--red); background: var(--red-soft); }
 
 @media (max-width: 700px) {
   .bk-intake { display: none; }

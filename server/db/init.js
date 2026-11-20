@@ -200,6 +200,13 @@ function migrate(database) {
   } catch (e) {
     console.warn("[db] companies merchant_id column:", e.message);
   }
+  // 平台待审单直连（lib/platformPending.js）：开了之后快线拉 PENDING 单进接单区，审批时先回写
+  // 盘方 /transactions/update。默认关，关着时一切照旧（只拉 COMPLETED、审批不碰盘方）。
+  try {
+    ensureColumn(database, "companies", "platform_writeback", "INTEGER NOT NULL DEFAULT 0");
+  } catch (e) {
+    console.warn("[db] companies platform_writeback column:", e.message);
+  }
   ensureIndex(database, "idx_customers_company_id", "CREATE INDEX idx_customers_company_id ON customers(company_id)");
   ensureIndex(
     database,
@@ -436,6 +443,9 @@ function migrate(database) {
     ensureColumn(database, "bank_tx_pending", "approved_entry_time", "TEXT NOT NULL DEFAULT ''");
     ensureColumn(database, "bank_tx_pending", "approved_at", "TEXT");
     ensureColumn(database, "bank_tx_pending", "approved_by", "TEXT NOT NULL DEFAULT ''");
+    // 平台单在盘方那边的状态（PENDING / COMPLETED / REJECTED / CANCELLED）。空串 = 老数据：
+    // 那时只拉 COMPLETED，等同已完成。见 lib/platformPending.js。
+    ensureColumn(database, "bank_tx_pending", "platform_status", "TEXT NOT NULL DEFAULT ''");
     const migratedHelpRows = database.prepare(`
       UPDATE bank_ledger
       SET trf_amount = amount_in,

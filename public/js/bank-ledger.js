@@ -1663,6 +1663,18 @@
   function pendingRemainingOf(r) {
     return r.remaining_amount != null ? Number(r.remaining_amount) : Number(r.amount || 0);
   }
+  // 平台待审单直连（server/lib/platformPending.js）：平台上还没审 / 已驳回 / 已取消的单在类型下面挂一个小标。
+  // 已完成（含老数据的空串）不挂——那是原来的样子。
+  const PLATFORM_BADGES = {
+    // 文案刻意中性：直连关着时这里审批会被拦下（要先去盘方后台审），开着时会先同步到平台。
+    PENDING: { text: "平台待审", tone: "warn", title: "盘方后台还没审这张单" },
+    REJECTED: { text: "平台已驳回", tone: "bad", title: "盘方已驳回这张单，不能审批" },
+    CANCELLED: { text: "平台已取消", tone: "bad", title: "这张单在盘方已取消，不能审批" },
+  };
+  function platformBadgeHtml(status) {
+    const b = PLATFORM_BADGES[String(status || "").toUpperCase()];
+    return `<span class="pend-platform${b ? ` pend-platform-${b.tone}` : ""}"${b ? ` title="${esc(b.title)}"` : " hidden"}>${b ? esc(b.text) : ""}</span>`;
+  }
   function pendingTxRowHtml(r, defaultPendTime) {
     const isWd = r.tx_type === "WITHDRAW";
     const paid = pendingPaidOf(r);
@@ -1675,8 +1687,8 @@
     const modeOptions = partial
       ? '<option value="split">拆分调钱</option>'
       : '<option value="bank">本户</option><option value="help">调钱</option><option value="split">拆分调钱</option><option value="redeposit">REDEP</option>';
-    return `<tr data-txid="${esc(r.tx_id)}" data-tx-time="${esc(r.tx_time || "")}" data-pending-amount="${esc(remaining)}" data-paid="${esc(paid)}">
-      <td translate="no">${esc(r.tx_type)}</td>
+    return `<tr data-txid="${esc(r.tx_id)}" data-tx-time="${esc(r.tx_time || "")}" data-pending-amount="${esc(remaining)}" data-paid="${esc(paid)}" data-platform="${esc(String(r.platform_status || "").toUpperCase())}">
+      <td><span translate="no">${esc(r.tx_type)}</span>${platformBadgeHtml(r.platform_status)}</td>
       <td><div class="pend-datetime"><label class="pend-date" title="调整入账日期（平台日期 ${esc(dateFromSql(r.tx_time, pendDate))}）"><span class="pend-date-label" aria-hidden="true">${esc(compactDateLabel(pendDate))}</span><input class="pend-date-input" type="date" value="${esc(pendDate)}"${pendMinDate ? ` min="${esc(pendMinDate)}"` : ""} max="${esc(todaySydney())}" aria-label="入账日期，平台原始日期 ${esc(dateFromSql(r.tx_time, pendDate))}"></label><input class="pend-time" type="time" step="60" value="${esc(pendTime)}" title="${esc(r.tx_time || "")}" aria-label="入账时间"></div></td>
       <td class="mono" translate="no">${esc(r.tx_id)}</td>
       <td translate="no">${esc(r.username)} / ${esc(pendName)}</td>
@@ -1876,6 +1888,14 @@
         if (anchor) anchor.after(row);
         else txBody.prepend(row);
         bindPendingTxRow(row);
+      } else {
+        // 平台状态变了（盘方后台审掉 / 驳回 / 取消）：只换那个小标，员工填了一半的东西一个不碰。
+        const platformStatus = String(r.platform_status || "").toUpperCase();
+        if ((row.dataset.platform || "") !== platformStatus) {
+          row.dataset.platform = platformStatus;
+          const badge = row.querySelector(".pend-platform");
+          if (badge) badge.outerHTML = platformBadgeHtml(platformStatus);
+        }
       }
       anchor = row;
       shown += 1;
@@ -1915,7 +1935,7 @@
           const skippedName = ledgerNameText(r.name);
           return `
           <tr data-txid="${esc(r.tx_id)}">
-            <td translate="no">${esc(r.tx_type)}</td>
+            <td><span translate="no">${esc(r.tx_type)}</span>${platformBadgeHtml(r.platform_status)}</td>
             <td class="mono">${esc(String(r.tx_time || "").slice(0, 16))}</td>
             <td class="mono" translate="no">${esc(r.tx_id)}</td>
             <td translate="no">${esc(r.username)} / ${esc(skippedName)}</td>
@@ -2638,6 +2658,8 @@
         tr.remove(); // 同上：先拿掉，别被刷新标成「已被他人处理」
         if (result && result.closed === false) {
           showToast(`已付 ${fmt(result.paid_amount)}，还差 ${fmt(result.remaining_amount)}`, { tone: "success" });
+        } else if (result && result.platform_status === "COMPLETED") {
+          showToast("已审批，平台已同步完成", { tone: "success" });
         }
         return reloadAll().then(() => loadPendingPanels());
       }).catch((err) => {
