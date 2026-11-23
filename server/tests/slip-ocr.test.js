@@ -1,0 +1,201 @@
+// 单据 OCR（CONTEXT.md「单据 REF」→ OCR，2026-11-23）。识别引擎换成假的：这里守的是
+// 「从 OCR 文本里抓什么」和「队列怎么挑单、怎么回填、不覆盖员工手填的」。
+// 识别率本身在 prototype/slip-ocr 分支里量过（README.md）。
+const test = require("node:test");
+const assert = require("node:assert/strict");
+
+const { parseSlipText, refConfidence, LOW_CONFIDENCE } = require("../lib/slipOcr");
+const { processSlipOcrQueue } = require("../services/slipOcr");
+const { listPendingTx } = require("../lib/bankApply");
+const { bankDatabase, addCompany } = require("./bank-fixture");
+
+// 两张真实样本的 OCR 原文（客户名换成假的）
+const DARK = `You have made a 3rd Party Transfer
+of PGK300.00 from XX424
+CurrPC*" -» BSP 0001393052
+Desc: test person Ref No:
+2632702061927004
+« oiGiceL
+
+Can't reply to this short code. Learn more`;
+const LIGHT = `You have made a 3rd Party Transfer of
+PGK30.00 from XX248 CurrPGK1.01 to
+BSP 0001225830 Desc: Food Ref No:
+2632702061939002
+#. Home
+Cancel Send
+T8213 14005016007080910`;
+
+test("BSP 短信：抓 REF / 金额 / 收款账号", () => {
+  assert.deepEqual(parseSlipText(DARK), { ref: "2632702061927004", amount: "300.00", account: "0001393052" });
+  assert.deepEqual(parseSlipText(LIGHT), { ref: "2632702061939002", amount: "30.00", account: "0001225830" });
+});
+
+test("REF 后面紧跟的字母词不拼进来（原型里 oiGiceL 的 o 被当成 0）", () => {
+  assert.equal(parseSlipText(DARK).ref, "2632702061927004");
+});
+
+test("REF 中间被空格 / 换行切开照样拼回；数字位置上的 O / l 当成 0 / 1", () => {
+  assert.equal(parseSlipText("Ref No: 2632702061 939002").ref, "2632702061939002");
+  assert.equal(parseSlipText("Ref No:\n26327O2061939OO2").ref, "2632702061939002");
+  assert.equal(parseSlipText("Ref No: 2632702061939002 # Home").ref, "2632702061939002");
+});
+
+test("不是刚好 16 位就不给 REF（画质很差时宁可空着让员工手填）", () => {
+  assert.equal(parseSlipText("Ref No: 26327020619270040").ref, "");
+  assert.equal(parseSlipText("Ref No: 263270206192700").ref, "");
+  assert.equal(parseSlipText("random text without ref").ref, "");
+});
+
+test("金额取 of PGK 那个，不取 CurrPGK 余额；千分位去掉", () => {
+  assert.equal(parseSlipText("Transfer of PGK1,250.00 from XX1 CurrPGK9.99 to BSP 0001").amount, "1250.00");
+  assert.equal(parseSlipText("CurrPGK9.99").amount, "");
+});
+
+test("REF 逐字置信度：取组成 REF 的那几个词里最低的", () => {
+  const words = [
+    { text: "Ref", confidence: 95 },
+    { text: "No:", confidence: 93 },
+    { text: "2632702061", confidence: 88 },
+    { text: "939002", confidence: 59 },
+    { text: "Home", confidence: 40 },
+  ];
+  assert.equal(refConfidence(words, "2632702061939002"), 59);
+  assert.equal(refConfidence(words, ""), -1);
+  assert.ok(LOW_CONFIDENCE > 59 && LOW_CONFIDENCE <= 90);
+});
+
+// ---- 队列 ----
+function setup() {
+  const db = bankDatabase();
+  db.exec(`
+    ALTER TABLE bank_ledger ADD COLUMN slip_ref TEXT NOT NULL DEFAULT '';
+    CREATE TABLE bank_tx_pending (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, company_id TEXT, tx_id TEXT, tx_type TEXT,
+      amount REAL, username TEXT, name TEXT, tx_time TEXT, state TEXT,
+      bank_account_id INTEGER DEFAULT 0, approve_mode TEXT DEFAULT '', c_status TEXT DEFAULT '',
+      approved_entry_time TEXT DEFAULT '', approved_at TEXT, approved_by TEXT DEFAULT '',
+      decided_at TEXT, decided_by TEXT DEFAULT '', created_at TEXT DEFAULT (datetime('now')),
+      platform_status TEXT NOT NULL DEFAULT '', attachment_url TEXT NOT NULL DEFAULT '',
+      slip_ref TEXT NOT NULL DEFAULT '', slip_ref_source TEXT NOT NULL DEFAULT '',
+      ocr_status TEXT NOT NULL DEFAULT '', ocr_attachment_url TEXT NOT NULL DEFAULT '',
+      ocr_attempts INTEGER NOT NULL DEFAULT 0, ocr_error TEXT NOT NULL DEFAULT '',
+      ocr_ref TEXT NOT NULL DEFAULT '', ocr_amount TEXT NOT NULL DEFAULT '', ocr_account TEXT NOT NULL DEFAULT '',
+      ocr_ref_conf INTEGER NOT NULL DEFAULT -1, ocr_at TEXT NOT NULL DEFAULT '',
+      UNIQUE(company_id, tx_id)
+    );
+    CREATE TABLE bank_balance_log (id INTEGER PRIMARY KEY, bank_account_id INTEGER, tx_id TEXT UNIQUE, amount REAL);
+  `);
+  addCompany(db, { id: "alpha", name: "Alpha" });
+  return db;
+}
+function pending(db, txId, { type = "DEPOSIT", slip = "https://cdn.example.com/a.jpg", ref = "", source = "", state = "pending" } = {}) {
+  db.prepare(
+    `INSERT INTO bank_tx_pending (company_id, tx_id, tx_type, amount, username, name, tx_time, state, attachment_url, slip_ref, slip_ref_source)
+     VALUES ('alpha', ?, ?, 300, 'u', 'U', '2026-11-23 10:00:00', ?, ?, ?, ?)`
+  ).run(txId, type, state, slip, ref, source);
+}
+const row = (db, txId) => db.prepare("SELECT * FROM bank_tx_pending WHERE tx_id = ?").get(txId);
+const fakeEngine = (text = DARK, words = [{ text: "2632702061927004", confidence: 91 }]) => {
+  const calls = [];
+  return {
+    calls,
+    fetchImage: async (url) => {
+      calls.push(url);
+      return Buffer.from("img");
+    },
+    recognize: async () => ({ text, words }),
+  };
+};
+
+test("队列：待处理、有单据的充值单识别后回填 REF（来源 ocr），提现 / 没单据 / 已处理的不碰", async () => {
+  const db = setup();
+  pending(db, "D1");
+  pending(db, "W1", { type: "WITHDRAW" });
+  pending(db, "D2", { slip: "" });
+  pending(db, "D3", { state: "approved" });
+  const engine = fakeEngine();
+  const n = await processSlipOcrQueue(db, engine, { limit: 10 });
+  assert.equal(n, 1);
+  assert.equal(engine.calls.length, 1);
+  const r = row(db, "D1");
+  assert.equal(r.ocr_status, "done");
+  assert.equal(r.ocr_ref, "2632702061927004");
+  assert.equal(r.ocr_amount, "300.00");
+  assert.equal(r.ocr_account, "0001393052");
+  assert.equal(r.ocr_ref_conf, 91);
+  assert.equal(r.slip_ref, "2632702061927004");
+  assert.equal(r.slip_ref_source, "ocr");
+  assert.equal(row(db, "W1").ocr_status, "");
+  // 同一张图不重复识别
+  assert.equal(await processSlipOcrQueue(db, engine, { limit: 10 }), 0);
+});
+
+test("员工手填过的 REF 不覆盖；OCR 结果照样存着供比对", async () => {
+  const db = setup();
+  pending(db, "D1", { ref: "1111222233334444", source: "manual" });
+  await processSlipOcrQueue(db, fakeEngine(), { limit: 10 });
+  const r = row(db, "D1");
+  assert.equal(r.slip_ref, "1111222233334444");
+  assert.equal(r.slip_ref_source, "manual");
+  assert.equal(r.ocr_ref, "2632702061927004");
+});
+
+test("客户换了单据：重新识别；新图认不出 REF 时清掉旧图的自动建议", async () => {
+  const db = setup();
+  pending(db, "D1");
+  await processSlipOcrQueue(db, fakeEngine(), { limit: 10 });
+  db.prepare("UPDATE bank_tx_pending SET attachment_url = 'https://cdn.example.com/b.jpg' WHERE tx_id = 'D1'").run();
+  const engine = fakeEngine("blurry nothing", []);
+  assert.equal(await processSlipOcrQueue(db, engine, { limit: 10 }), 1);
+  const r = row(db, "D1");
+  assert.equal(r.ocr_attachment_url, "https://cdn.example.com/b.jpg");
+  assert.equal(r.ocr_ref, "");
+  assert.equal(r.slip_ref, "");
+  assert.equal(r.slip_ref_source, "");
+});
+
+test("取图 / 识别失败：记失败、最多试 3 次、两次之间隔够时间", async () => {
+  const db = setup();
+  pending(db, "D1");
+  const broken = { fetchImage: async () => { throw new Error("HTTP 502"); }, recognize: async () => ({}) };
+  let now = Date.parse("2026-11-23T00:00:00Z");
+  const opts = { limit: 10, now: () => now };
+  await processSlipOcrQueue(db, broken, opts);
+  assert.equal(row(db, "D1").ocr_status, "failed");
+  assert.equal(row(db, "D1").ocr_attempts, 1);
+  assert.match(row(db, "D1").ocr_error, /502/);
+  assert.equal(await processSlipOcrQueue(db, broken, opts), 0, "刚失败，还没到重试时间");
+  now += 61_000;
+  await processSlipOcrQueue(db, broken, opts);
+  now += 61_000;
+  await processSlipOcrQueue(db, broken, opts);
+  assert.equal(row(db, "D1").ocr_attempts, 3);
+  now += 61_000;
+  assert.equal(await processSlipOcrQueue(db, broken, opts), 0, "试满 3 次就不再试");
+});
+
+test("识别期间单子被审批了 / 换了图：结果不写回", async () => {
+  const db = setup();
+  pending(db, "D1");
+  const engine = {
+    fetchImage: async () => {
+      db.prepare("UPDATE bank_tx_pending SET attachment_url = 'https://cdn.example.com/new.jpg' WHERE tx_id = 'D1'").run();
+      return Buffer.from("x");
+    },
+    recognize: async () => ({ text: DARK, words: [] }),
+  };
+  await processSlipOcrQueue(db, engine, { limit: 10 });
+  assert.equal(row(db, "D1").slip_ref, "");
+  assert.equal(row(db, "D1").ocr_status, "");
+});
+
+test("接单区列表带上 OCR 结果", async () => {
+  const db = setup();
+  pending(db, "D1");
+  await processSlipOcrQueue(db, fakeEngine(), { limit: 10 });
+  const [r] = listPendingTx(db, "alpha");
+  assert.equal(r.ocr_amount, "300.00");
+  assert.equal(r.ocr_account, "0001393052");
+  assert.equal(r.slip_ref_source, "ocr");
+});

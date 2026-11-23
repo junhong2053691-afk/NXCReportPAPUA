@@ -257,11 +257,20 @@
     // is_self = 本公司自己的名字（别家怎么叫我），录入时不能填，服务端也会拒（见 bankApply.selfCStatusNames）。
     return (options || []).filter((o) => !Number(o.is_self)).map((o) => o.name);
   }
+  // PAPUA（2026-11-23 用户要求）：公司没设任何 C STATUS 选项就把 C STATUS 从界面上收起来，
+  // 支付设置里加一个选项就自动回来。选项删了但当天还有 C STATUS 数据（报表、对平告警、流水）时照样显示，
+  // 钱不能凭空看不见。只管显示，后端口径一律不动。
+  function usesCStatus(options, report, ledgerRows) {
+    if ((options || []).length) return true;
+    if ((report?.companyRows || []).length) return true;
+    if ((report?.reconcileAlerts || []).length) return true;
+    return (ledgerRows || []).some((r) => String(r?.c_status || "").trim() !== "");
+  }
 
   window.BankCommon = {
     tr, esc, plainDisplayText, ledgerNameText, fmt, fmtMetric, parseNum,
     statusList, loadStatusOptions, parseStatus, statusLabel, statusClass, statusStyleAttr,
     bankBranchOf, tabLabel, bankPickerLabel, usableBanks, isBalanceExcluded, totalBalance,
-    bankDisplayBalance, cStatusNames, alertThresholdReached, limitLevel, bankInfoHtml, bankCopyText, copyBankInfo,
+    bankDisplayBalance, cStatusNames, usesCStatus, alertThresholdReached, limitLevel, bankInfoHtml, bankCopyText, copyBankInfo,
   };
 })();

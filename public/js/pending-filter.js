@@ -21,7 +21,7 @@ function filterPendingRows(rows, opts) {
   return (Array.isArray(rows) ? rows : []).filter((r) => {
     if (type && String(r.tx_type || "").toUpperCase() !== type) return false;
     if (!q) return true;
-    const hay = [r.tx_id, r.username, r.name, r.tx_time, pendingAmountKeys(r.amount)]
+    const hay = [r.tx_id, r.username, r.name, r.tx_time, r.slip_ref, pendingAmountKeys(r.amount)]
       .map((v) => String(v == null ? "" : v))
       .join(" ")
       .toLowerCase();

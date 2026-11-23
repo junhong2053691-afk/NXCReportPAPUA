@@ -11,6 +11,7 @@ const ACTION_LABELS = {
   "ledger.restored": "恢复流水",
   "pending.approved": "审批平台单",
   "pending.skipped": "跳过平台单",
+  "pending.rejected": "驳回平台单",
   "pending.restored": "恢复待处理",
   "pending.deleted": "删除已跳过单",
   "pending.closed_short": "按已付结单",

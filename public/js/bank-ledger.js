@@ -3,7 +3,7 @@
 
   // 一份脚本、两种视图（2026-11-10 拆页，按 .bkv2 的 data-view 分流）：
   //   workspace = 交易页（/bank-ledger.html）：运营中渠道列表（逐行勾实时收款，点行去交易记录）+
-  //               右侧今日报表 + KPI + 未对平报警 + 接单区（平台单审批 / 已跳过）+ 调钱。没有流水表。
+  //               右侧今日报表 + KPI + 未对平报警 + 接单区（平台单审批 / 驳回）+ 调钱。没有流水表。
   //   records   = 交易记录页（/bank-transactions.html）：流水表（渠道 / STATUS / 搜索筛选、编辑、
   //               最近删除、OPERATOR 列）。不跑接单区，待审批角标与报警声由 app.js 负责。
   // 页面里缺的节点各函数都 ?. 容错，真正分流的只有 VIEW 判断的那几处。
@@ -49,7 +49,6 @@
   const RECONCILE_ALARM_SOUND = "/sounds/dragon-studio-alert-444816.mp3";
   let reconcileAlarm = null;
   let reconcileRendering = false;
-  let lastSkippedPendingCount = 0;
 
   let bankLoadRequest = 0;
   let ledgerLoadRequest = 0;
@@ -66,9 +65,11 @@
     return true;
   }
 
+  // ref = 单据 REF（server/lib/slipRef.js）。放在最后：手机卡片的 CSS 按 nth-child 定位前 13 格，
+  // 加在中间会把它们全部错开。
   const GRID_FIELDS = [
     "time", "tx_id", "status", "in", "out", "help_trf",
-    "bank_acc", "username", "name", "c_status", "other", "remark",
+    "bank_acc", "username", "name", "c_status", "other", "remark", "ref",
   ];
   const PROBLEM_OPTIONS = ["进错钱", "金额不对", "重复入账", "客户认领", "需要检查", "其他问题"];
 
@@ -306,6 +307,7 @@
       c_status: r?.c_status || "",
       other: r?.other_info || "",
       remark: r?.remark || "",
+      ref: r?.slip_ref || "",
     };
   }
   function readRow(tr) {
@@ -327,6 +329,7 @@
       c_status: g("c_status"),
       other_info: g("other"),
       remark: g("remark"),
+      slip_ref: g("ref"),
     };
   }
   function rowHasData(body, isExisting) {
@@ -340,7 +343,7 @@
     const num = f === "in" || f === "out" || f === "help_trf";
     const pick = f === "status" || f === "c_status" || f === "bank_acc" || f === "other";
     const stCls = f === "status" && val ? statusClass(parseStatus(val)) : "";
-    const cls = ["sheet-cell", `field-${f.replace(/_/g, "-")}`, num ? "sheet-num" : "", f === "time" ? "sheet-time" : "", f === "tx_id" ? "mono" : "", pick ? "sheet-pick" : "", stCls].filter(Boolean).join(" ");
+    const cls = ["sheet-cell", `field-${f.replace(/_/g, "-")}`, num ? "sheet-num" : "", f === "time" ? "sheet-time" : "", f === "tx_id" || f === "ref" ? "mono" : "", pick ? "sheet-pick" : "", stCls].filter(Boolean).join(" ");
     let attrs = ` data-f="${f}" class="${cls}" value="${esc(String(val ?? ""))}" autocomplete="off" spellcheck="false"`;
     if (f === "status") attrs += ` style="${statusStyleAttr(val)}"`;
     if (f === "bank_acc" && bankId) attrs += ` data-bank-id="${bankId}"`;
@@ -563,7 +566,7 @@
     }
     const parsedStatus = f === "status" ? parseStatus(val) : "";
     const stCls = f === "status" ? statusClass(parsedStatus) : "";
-    const cls = ["ro-cell", `field-${f.replace(/_/g, "-")}`, num ? "sheet-num" : "", f === "time" ? "sheet-time" : "", f === "tx_id" ? "mono" : "", stCls].filter(Boolean).join(" ");
+    const cls = ["ro-cell", `field-${f.replace(/_/g, "-")}`, num ? "sheet-num" : "", f === "time" ? "sheet-time" : "", f === "tx_id" || f === "ref" ? "mono" : "", stCls].filter(Boolean).join(" ");
     const text = f === "status" ? statusLabel(parsedStatus) : (f === "name" ? plainDisplayText(val) : String(val ?? ""));
     const style = f === "status" ? ` style="${statusStyleAttr(parsedStatus)}"` : "";
     // translate="no": every GRID_FIELD is data (remark, other_info, name,
@@ -966,9 +969,31 @@
     return api("/api/banks/c-status-options", { bg: true }).then((d) => {
       cStatusOptions = d.options || [];
       companyOptions = d.companies || [];
+      cStatusOptionsLoaded = true;
       populateCstatusOptions();
       fillCompanySelects();
+      applyCStatusVisibility();
     }).catch(() => {});
+  }
+  // 公司没设 C STATUS 选项就把它从界面上收起来（规则在 BC.usesCStatus）。显示靠 body.no-cstatus 的 CSS，
+  // 不删单元格——交易记录页手机卡片按 nth-child 定位，删列会错位。选项没拉到之前一律当「在用」，免得闪一下又出来。
+  let cStatusOptionsLoaded = false;
+  function cStatusInUse() {
+    return !cStatusOptionsLoaded || BC.usesCStatus(cStatusOptions, dailyReport, ledgerRows);
+  }
+  function applyCStatusVisibility() {
+    const inUse = cStatusInUse();
+    // 挂在 body 上：调钱弹窗、C STATUS 抽屉都在 .bkv2 外面。
+    document.body.classList.toggle("no-cstatus", !inUse);
+    // 交易记录页表尾 TOTAL 后面那格横跨剩下的列；C STATUS 列藏掉时少跨一格。
+    const tailCell = document.querySelector(".sheet-total-row > td:last-child");
+    if (tailCell) tailCell.colSpan = inUse ? 9 : 8;
+    // <option> 用 CSS 藏不稳（Safari 不认），直接切 hidden / disabled；已选中的不动，免得员工正在填的单被换掉。
+    document.querySelectorAll('.pend-mode option[value="help"]').forEach((opt) => {
+      const off = !inUse && !opt.selected;
+      opt.hidden = off;
+      opt.disabled = off;
+    });
   }
   function loadStatusOptions() {
     return BC.loadStatusOptions().then(() => {
@@ -982,14 +1007,13 @@
     return api("/api/banks/pending-counts", { bg: true }).then((d) => {
       const total = Number(d.total || 0);
       const platformCount = Number(d.pending_tx || 0);
-      lastSkippedPendingCount = Number(d.skipped_tx || 0);
       if (typeof window.updateBankPendingBadge === "function") {
         window.updateBankPendingBadge(total);
       }
       if (typeof window.updatePlatformPendingSound === "function") {
         window.updatePlatformPendingSound(platformCount);
       }
-      maybeRefreshIntake(platformCount, lastSkippedPendingCount);
+      maybeRefreshIntake(platformCount);
       if (lastPendingTotal != null && total > lastPendingTotal) {
         showToast(`有 ${total} 笔待审批`, { tone: "warning" });
       }
@@ -1065,10 +1089,10 @@
   // 不用再点按钮。2026-11-09 起电脑上**永远展开、不能折叠**（用户要求）。手机上不占页面：
   // 底栏「待处理」把同一个节点以全屏浮层打开（MOBILE_MQ），只有一份实现。
   //
-  // 刷新由 refreshPendingBadge（每 5 / 8 秒）驱动：平台单数或已跳过数一变就拉一次，
+  // 刷新由 refreshPendingBadge（每 5 / 8 秒）驱动：平台单数一变就拉一次，
   // 数字没变也每 INTAKE_FALLBACK_MS 补拉一次（一笔进一笔出时数字不变）。
   const INTAKE_FALLBACK_MS = 30000;
-  let intakeCounts = null; // 上次画进接单区的 [平台单数, 已跳过数]
+  let intakeCounts = null; // 上次画进接单区的 [平台单数]
   let intakeLoadedAt = 0;
 
   function intakeZone() {
@@ -1102,8 +1126,8 @@
     const note = document.getElementById("bk-intake-empty");
     if (note) note.hidden = !empty;
   }
-  function maybeRefreshIntake(tx, skipped) {
-    const changed = !intakeCounts || intakeCounts[0] !== tx || intakeCounts[1] !== skipped;
+  function maybeRefreshIntake(tx) {
+    const changed = !intakeCounts || intakeCounts[0] !== tx;
     if (changed || Date.now() - intakeLoadedAt > INTAKE_FALLBACK_MS) {
       loadPendingPanels({ background: true }).catch(() => {});
     }
@@ -1131,15 +1155,17 @@
       const rowStatus = inferRowStatus(r);
       if (sf && rowStatus !== sf) return false;
       if (!q) return true;
-      const hay = [statusLabel(rowStatus), r.tx_id, r.username, r.name, r.bank_acc, r.c_status, r.other_info, r.remark].join(" ").toLowerCase();
-      return hay.includes(q);
+      const hay = [statusLabel(rowStatus), r.tx_id, r.username, r.name, r.bank_acc, r.c_status, r.other_info, r.remark, r.slip_ref].join(" ").toLowerCase();
+      // REF 存的是规范化后的值（去掉空格 / 连字符），照抄单据上带空格的号码也要搜得到。
+      const qRef = q.replace(/[\s\-/]+/g, "");
+      return hay.includes(q) || (qRef.length >= 4 && String(r.slip_ref || "").toLowerCase().includes(qRef));
     });
     // 最新一条在最上面（2026-11-13 用户要求）；序号跟着时间走，最新那条最大，新单进来老单序号不变。
     // 后端仍按 entry_time 升序分页（loadSheet 并发拉页再拼，升序才稳定），只在这里倒过来画。
     const n = filtered.length;
     const rowsHtml = filtered.slice().reverse().map((r, i) => buildGridRow(r, n - i, false)).join("");
     const emptyHtml = !rowsHtml && !adding
-      ? `<tr><td colspan="15" class="sheet-empty">${q || sf ? "\u6ca1\u6709\u5339\u914d\u7b5b\u9009\u6761\u4ef6\u7684\u6d41\u6c34" : "\u5f53\u5929\u6682\u65e0\u6d41\u6c34"}</td></tr>`
+      ? `<tr><td colspan="16" class="sheet-empty">${q || sf ? "\u6ca1\u6709\u5339\u914d\u7b5b\u9009\u6761\u4ef6\u7684\u6d41\u6c34" : "\u5f53\u5929\u6682\u65e0\u6d41\u6c34"}</td></tr>`
       : "";
     tbody.innerHTML = rowsHtml + emptyHtml + (adding ? buildGridRow(null, "+", true) : "");
     renderIcons(tbody);
@@ -1147,6 +1173,7 @@
   function renderSheet() {
     renderFooterTotals();
     renderGrid();
+    applyCStatusVisibility();
   }
   // 与后端 bankReport 的 total_balance 同源（规则在 bank-common.js）。
   function totalBalance() {
@@ -1167,6 +1194,7 @@
     renderReconcileAlertV2();
     renderReportPanel();
     renderCstatusPanel();
+    applyCStatusVisibility();
   }
   function reportValClass(label, value, isMetric) {
     if (isMetric) return "";
@@ -1485,26 +1513,19 @@
       b.tabIndex = active ? 0 : -1;
     });
     const txPanel = document.getElementById("pending-tx-panel");
-    const skippedPanel = document.getElementById("pending-skipped-panel");
     if (txPanel) {
       txPanel.hidden = tab !== "tx";
       txPanel.style.display = tab === "tx" ? "" : "none";
-    }
-    if (skippedPanel) {
-      skippedPanel.hidden = tab !== "skipped";
-      skippedPanel.style.display = tab === "skipped" ? "" : "none";
     }
     if (!opts?.silent && tab === "tx" && typeof window.acknowledgePlatformPendingSound === "function") {
       window.acknowledgePlatformPendingSound();
     }
   }
-  function setPendingTabCounts(txCount, skippedCount) {
-    lastSkippedPendingCount = Number(skippedCount || 0);
-    updateIntakeEmpty(txCount, skippedCount);
+  function setPendingTabCounts(txCount) {
+    updateIntakeEmpty(txCount, 0);
     document.querySelectorAll(".pending-tab").forEach((b) => {
-      const tab = b.dataset.tab;
-      const n = tab === "skipped" ? skippedCount : txCount;
-      const base = tab === "skipped" ? "已跳过" : "平台订单";
+      const n = txCount;
+      const base = "平台订单";
       // 笔数单独一个节点：整串「平台订单 (3)」不是字典 key，英文模式下会原样漏出中文。
       b.innerHTML = `<span>${base}</span>${n > 0 ? ` <span class="pending-tab-count" translate="no">(${n})</span>` : ""}`;
     });
@@ -1664,12 +1685,259 @@
   const PLATFORM_BADGES = {
     // 文案刻意中性：直连关着时这里审批会被拦下（要先去盘方后台审），开着时会先同步到平台。
     PENDING: { text: "平台待审", tone: "warn", title: "盘方后台还没审这张单" },
+    PROCESSING: { text: "平台处理中", tone: "warn", title: "盘方后台有人点开了这张单，还没有结果" },
     REJECTED: { text: "平台已驳回", tone: "bad", title: "盘方已驳回这张单，不能审批" },
     CANCELLED: { text: "平台已取消", tone: "bad", title: "这张单在盘方已取消，不能审批" },
   };
   function platformBadgeHtml(status) {
     const b = PLATFORM_BADGES[String(status || "").toUpperCase()];
     return `<span class="pend-platform${b ? ` pend-platform-${b.tone}` : ""}"${b ? ` title="${esc(b.title)}"` : " hidden"}>${b ? esc(b.text) : ""}</span>`;
+  }
+  // 客户付款单据（server/lib/pendingReceipt.js）：<img src> 带不了 X-Company-Id 头，CSP 也不放行盘方 CDN，
+  // 所以用 fetch + companyHeaders() 打服务端代取接口，拿回来做成 blob: 显示。按单号缓存，
+  // 后台增量刷新、重画同一张单都不重取；单子离开接单区时释放。
+  const receiptCache = new Map(); // tx_id -> { src: string, promise: Promise<string> }
+  function receiptThumbHtml(r) {
+    const has = Boolean(String(r.attachment_url || "").trim());
+    if (!has && r.tx_type === "DEPOSIT") {
+      // 充值必须有单据（CONTEXT.md「单据 REF」）：没图只能 REDEP 或驳回，同步拿到图后自动解锁。
+      return '<div class="pend-receipt is-none is-missing" title="充值必须有单据：没有真钱进来请选 REDEP，否则等客户补单据或驳回"><span>缺单据</span></div>';
+    }
+    if (!has) return '<div class="pend-receipt is-none" title="客户还没有上传单据"><span>无单据</span></div>';
+    return `<button type="button" class="pend-receipt is-loading" title="查看单据大图" aria-label="查看客户付款单据"><img alt="" hidden><span>加载中…</span></button>`;
+  }
+  // 单据 REF（server/lib/slipRef.js）：只有充值单有。填完（change）就存草稿，审批时随请求一起发。
+  // 单据 OCR（server/services/slipOcr.js）在后台把 REF 填成建议值（slip_ref_source = ocr），
+  // 读出的金额 / 收款账号拿来和这张单比。提示一条一个小标，最严重的决定输入框要不要标红。
+  const OCR_LOW_CONFIDENCE = 85; // 与 server/lib/slipOcr.js 的 LOW_CONFIDENCE 一致
+  const centsOf = (v) => Math.round(Number(v || 0) * 100);
+  const digitsOf = (v) => String(v || "").replace(/\D/g, "");
+  function pendingRowData(tr) {
+    return pendingTxAll.find((r) => String(r.tx_id) === tr.dataset.txid) || null;
+  }
+  function refNoteParts(tr, flags, error) {
+    const chips = [];
+    const chip = (tone, html) => chips.push({ tone, html });
+    const value = tr?.querySelector(".pend-ref-input")?.value.trim() ?? "";
+    if (error) chip("bad", `<span>${esc(error)}</span>`);
+    if (flags?.slip_ref_used_tx) chip("bad", `<span>REF 已入账过</span> <b translate="no">${esc(flags.slip_ref_used_tx)}</b>`);
+    if (flags?.slip_ref_dup_tx) chip("warn", `<span>同 REF 待审单</span> <b translate="no">${esc(flags.slip_ref_dup_tx)}</b>`);
+    if (flags) {
+      if (flags.slip_ref_source === "ocr" && flags.slip_ref && value === flags.slip_ref) {
+        chip("info", "<span>自动识别</span>");
+        const conf = Number(flags.ocr_ref_conf);
+        if (conf >= 0 && conf < OCR_LOW_CONFIDENCE) chip("warn", "<span>识别不清，请对照单据核对</span>");
+      } else if (flags.ocr_ref && value && value.toUpperCase().replace(/[\s\-/]+/g, "") !== flags.ocr_ref) {
+        // 员工手填的和单据上认出来的不一样：可能抄错，也可能 OCR 错，提醒对一眼。
+        chip("warn", `<span>与单据识别不同</span> <b translate="no">${esc(flags.ocr_ref)}</b>`);
+      } else if (flags.ocr_status === "done" && !flags.ocr_ref && !value) {
+        chip("warn", "<span>没认出 REF，请对照单据手填</span>");
+      } else if (flags.ocr_status === "failed" && Number(flags.ocr_attempts) >= 3 && !value) {
+        chip("warn", "<span>自动识别失败，请手填</span>");
+      }
+      if (flags.ocr_amount && centsOf(flags.ocr_amount) !== centsOf(flags.amount)) {
+        chip("bad", `<span>金额不符 · 单据</span> <b translate="no">PGK${esc(flags.ocr_amount)}</b>`);
+      }
+      const bankSel = tr?.querySelector("select.pend-bank-deposit");
+      const bank = bankSel ? bankRows.find((b) => String(b.id) === bankSel.value) : null;
+      if (flags.ocr_account && bank && digitsOf(bank.account_number) && digitsOf(bank.account_number) !== digitsOf(flags.ocr_account)) {
+        chip("bad", `<span>收款户不符 · 单据</span> <b translate="no">BSP ${esc(flags.ocr_account)}</b>`);
+      }
+    }
+    const tone = chips.some((c) => c.tone === "bad") ? "bad" : chips.some((c) => c.tone === "warn") ? "warn" : chips.length ? "info" : "";
+    const html = chips.map((c) => `<span class="pend-ref-chip" data-tone="${c.tone}">${c.html}</span>`).join("");
+    return { html, tone };
+  }
+  function pendingRefHtml(r) {
+    if (r.tx_type !== "DEPOSIT") return "";
+    // 提示由 bindPendingTxRow 画（要看 BANK 下拉选了哪个户口）。
+    return `<label class="pend-ref"><span class="pend-ref-label">REF</span><input class="pend-ref-input mono" type="text" value="${esc(r.slip_ref || "")}" autocomplete="off" spellcheck="false" maxlength="60" placeholder="单据 REF" aria-label="单据 REF" translate="no"></label><span class="pend-ref-note" role="status" aria-live="polite"></span>`;
+  }
+  function receiptCellHtml(r) {
+    return receiptThumbHtml(r) + pendingRefHtml(r);
+  }
+  function renderPendingRefNote(tr, flags = pendingRowData(tr), error = "") {
+    const notes = [tr.querySelector(".pend-ref-note")];
+    if (receiptViewerRow === tr) notes.push(document.querySelector(".receipt-viewer-ref-note"));
+    const { html, tone } = refNoteParts(tr, flags, error);
+    for (const note of notes) {
+      if (!note) continue;
+      note.innerHTML = html;
+      note.dataset.tone = tone;
+    }
+    const input = tr.querySelector(".pend-ref-input");
+    input?.classList.toggle("is-invalid", Boolean(error) || Boolean(flags?.slip_ref_used_tx));
+  }
+  function savePendingRef(tr) {
+    const input = tr.querySelector(".pend-ref-input");
+    if (!input) return Promise.resolve();
+    const raw = input.value;
+    if (raw === (tr.dataset.savedRef ?? "")) return Promise.resolve();
+    tr.dataset.savedRef = raw;
+    return api(`/api/banks/pending-tx/${encodeURIComponent(tr.dataset.txid)}/slip-ref`, {
+      method: "PUT",
+      body: JSON.stringify({ slip_ref: raw }),
+    }).then((res) => {
+      const row = res?.row || {};
+      tr.dataset.savedRef = row.slip_ref || "";
+      // 服务端规范化过（转大写、去空格 / 连字符）：员工还在改时别抢他的光标。
+      if (document.activeElement !== input && input.value === raw) input.value = row.slip_ref || "";
+      // 列表里那一份跟着换（来源变成 manual、同 REF 提示重算），后台刷新前提示也是新的。
+      const cached = pendingRowData(tr);
+      if (cached) Object.assign(cached, row);
+      syncReceiptViewerRef(tr);
+      renderPendingRefNote(tr, cached || row);
+    }).catch((err) => {
+      delete tr.dataset.savedRef;
+      renderPendingRefNote(tr, pendingRowData(tr), err.message || "REF 保存失败");
+    });
+  }
+  // 充值单 MODE = 本户（进银行）时必须有单据；没图就锁审批。REDEP 不要单据。
+  function updateDepositSlipGate(tr) {
+    if (!tr.querySelector(".pend-ref-input")) return;
+    const mode = tr.querySelector(".pend-mode")?.value || "bank";
+    const blocked = mode === "bank" && !String(tr.dataset.receipt || "").trim();
+    const approve = tr.querySelector(".pend-approve");
+    if (approve && !tr.classList.contains("pend-row-gone")) {
+      approve.disabled = blocked;
+      approve.title = blocked ? "充值必须有单据：没有真钱进来请选 REDEP，否则等客户补单据或驳回" : "";
+    }
+    tr.querySelector(".pend-ref")?.toggleAttribute("hidden", mode !== "bank");
+  }
+  function receiptSrc(txId) {
+    const key = String(txId);
+    const hit = receiptCache.get(key);
+    if (hit) return hit.promise;
+    const entry = { src: "", promise: null };
+    entry.promise = fetch(`/api/banks/pending-tx/${encodeURIComponent(key)}/receipt`, { headers: companyHeaders() })
+      .then(async (res) => {
+        if (!res.ok) {
+          const data = await res.json().catch(() => ({}));
+          throw new Error(data.error || `HTTP ${res.status}`);
+        }
+        entry.src = URL.createObjectURL(await res.blob());
+        return entry.src;
+      })
+      .catch((e) => {
+        receiptCache.delete(key); // 失败不缓存，点「重试」再取
+        throw e;
+      });
+    receiptCache.set(key, entry);
+    return entry.promise;
+  }
+  function loadReceiptThumb(tr) {
+    const btn = tr.querySelector(".pend-receipt:not(.is-none)");
+    if (!btn) return;
+    const img = btn.querySelector("img");
+    const label = btn.querySelector("span");
+    btn.classList.add("is-loading");
+    btn.classList.remove("is-error");
+    if (label) label.textContent = "加载中…";
+    receiptSrc(tr.dataset.txid).then((src) => {
+      if (!btn.isConnected) return;
+      img.src = src;
+      img.hidden = false;
+      btn.classList.remove("is-loading");
+      if (label) label.textContent = "";
+    }).catch((e) => {
+      if (!btn.isConnected) return;
+      btn.classList.remove("is-loading");
+      btn.classList.add("is-error");
+      btn.title = e.message || "单据加载失败"; // 服务端的原因（超时 / 不是图片 …），格子里写「加载失败 · 重试」
+      if (label) label.textContent = "加载失败 · 重试";
+    });
+  }
+  function releaseReceipts(liveIds) {
+    for (const [key, entry] of receiptCache) {
+      if (liveIds.has(key)) continue;
+      if (entry.src) URL.revokeObjectURL(entry.src);
+      receiptCache.delete(key);
+    }
+  }
+  // 大图下面的 REF 框和这一行的 REF 框是同一个值：在大图这边打字写回行里（行标脏、照常存草稿）。
+  let receiptViewerRow = null;
+  function syncReceiptViewerRef(tr) {
+    if (receiptViewerRow !== tr) return;
+    const viewerInput = document.getElementById("receipt-viewer-ref-input");
+    const rowInput = tr.querySelector(".pend-ref-input");
+    if (viewerInput && rowInput && document.activeElement !== viewerInput) viewerInput.value = rowInput.value;
+  }
+  function openReceiptViewer(tr) {
+    const overlay = document.getElementById("receipt-viewer");
+    if (!overlay) return;
+    const img = overlay.querySelector(".receipt-viewer-img");
+    const meta = overlay.querySelector(".receipt-viewer-meta");
+    const open = overlay.querySelector(".receipt-viewer-open");
+    const user = tr.querySelector("td:nth-child(4)")?.textContent.trim() || "";
+    const amt = tr.querySelector("td:nth-child(5)")?.firstChild?.textContent?.trim() || "";
+    if (meta) meta.textContent = [tr.dataset.txid, user, amt].filter(Boolean).join(" · ");
+    overlay.classList.remove("is-zoomed");
+    img.removeAttribute("src");
+    open.removeAttribute("href");
+    receiptViewerRow = tr;
+    const refBox = overlay.querySelector(".receipt-viewer-ref");
+    const rowRef = tr.querySelector(".pend-ref-input");
+    const refEditable = Boolean(rowRef) && !rowRef.disabled && !tr.querySelector(".pend-ref")?.hidden;
+    if (refBox) refBox.hidden = !refEditable;
+    const viewerNote = overlay.querySelector(".receipt-viewer-ref-note");
+    if (viewerNote) {
+      const rowNote = tr.querySelector(".pend-ref-note");
+      viewerNote.innerHTML = rowNote ? rowNote.innerHTML : "";
+      viewerNote.dataset.tone = rowNote?.dataset.tone || "";
+    }
+    overlay.classList.add("show");
+    if (refEditable) {
+      const viewerInput = document.getElementById("receipt-viewer-ref-input");
+      viewerInput.value = rowRef.value;
+      viewerInput.focus();
+    } else {
+      overlay.querySelector(".receipt-viewer-close")?.focus();
+    }
+    receiptSrc(tr.dataset.txid).then((src) => {
+      img.src = src;
+      open.href = src;
+    }).catch((e) => {
+      if (meta) meta.textContent = `${tr.dataset.txid} · ${e.message || "单据加载失败"}`;
+    });
+  }
+  function setupReceiptViewer() {
+    const overlay = document.getElementById("receipt-viewer");
+    if (!overlay || overlay.dataset.bound) return;
+    overlay.dataset.bound = "1";
+    const viewerRef = document.getElementById("receipt-viewer-ref-input");
+    const close = () => {
+      // 关大图时把没提交的 REF 存掉（等同在行里填完离开输入框）。
+      if (receiptViewerRow?.isConnected) savePendingRef(receiptViewerRow);
+      receiptViewerRow = null;
+      overlay.classList.remove("show");
+    };
+    viewerRef?.addEventListener("input", () => {
+      const rowInput = receiptViewerRow?.querySelector(".pend-ref-input");
+      if (!rowInput) return;
+      rowInput.value = viewerRef.value;
+      receiptViewerRow.dataset.dirty = "1";
+    });
+    viewerRef?.addEventListener("change", () => {
+      if (receiptViewerRow?.isConnected) savePendingRef(receiptViewerRow);
+    });
+    viewerRef?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") close();
+    });
+    overlay.addEventListener("click", (e) => {
+      if (e.target === overlay || e.target.closest(".receipt-viewer-close")) close();
+      else if (e.target.closest(".receipt-viewer-img")) overlay.classList.toggle("is-zoomed");
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && overlay.classList.contains("show")) close();
+    });
+    document.getElementById("pending-tx-rows")?.addEventListener("click", (e) => {
+      const btn = e.target.closest(".pend-receipt:not(.is-none)");
+      if (!btn) return;
+      const tr = btn.closest("tr[data-txid]");
+      if (!tr) return;
+      if (btn.classList.contains("is-error")) loadReceiptThumb(tr);
+      else if (!btn.classList.contains("is-loading")) openReceiptViewer(tr);
+    });
   }
   function pendingTxRowHtml(r, defaultPendTime) {
     const isWd = r.tx_type === "WITHDRAW";
@@ -1682,8 +1950,8 @@
     const pendName = ledgerNameText(r.name);
     const modeOptions = partial
       ? '<option value="split">拆分调钱</option>'
-      : '<option value="bank">本户</option><option value="help">调钱</option><option value="split">拆分调钱</option><option value="redeposit">REDEP</option>';
-    return `<tr data-txid="${esc(r.tx_id)}" data-tx-time="${esc(r.tx_time || "")}" data-pending-amount="${esc(remaining)}" data-paid="${esc(paid)}" data-platform="${esc(String(r.platform_status || "").toUpperCase())}">
+      : `<option value="bank">本户</option>${cStatusInUse() ? '<option value="help">调钱</option>' : ""}<option value="split">拆分调钱</option><option value="redeposit">REDEP</option>`;
+    return `<tr data-txid="${esc(r.tx_id)}" data-tx-time="${esc(r.tx_time || "")}" data-pending-amount="${esc(remaining)}" data-paid="${esc(paid)}" data-platform="${esc(String(r.platform_status || "").toUpperCase())}" data-receipt="${esc(String(r.attachment_url || "").trim())}" data-saved-ref="${esc(r.slip_ref || "")}">
       <td><span translate="no">${esc(r.tx_type)}</span>${platformBadgeHtml(r.platform_status)}</td>
       <td><div class="pend-datetime"><label class="pend-date" title="调整入账日期（平台日期 ${esc(dateFromSql(r.tx_time, pendDate))}）"><span class="pend-date-label" aria-hidden="true">${esc(compactDateLabel(pendDate))}</span><input class="pend-date-input" type="date" value="${esc(pendDate)}"${pendMinDate ? ` min="${esc(pendMinDate)}"` : ""} max="${esc(todaySydney())}" aria-label="入账日期，平台原始日期 ${esc(dateFromSql(r.tx_time, pendDate))}"></label><input class="pend-time" type="time" step="60" value="${esc(pendTime)}" title="${esc(r.tx_time || "")}" aria-label="入账时间"></div></td>
       <td class="mono" translate="no">${esc(r.tx_id)}</td>
@@ -1710,20 +1978,30 @@
            </div>`
         : `<select class="pend-bank pend-bank-deposit">${depositBankOptionsHtml()}</select>`}</td>
       <td><input class="pend-remark" placeholder="REMARK"></td>
-      <td>
+      <td class="pend-actions">
         <button type="button" class="btn btn-success btn-xs pend-approve">审批</button>
         ${partial
           ? '<button type="button" class="btn btn-outline btn-xs pend-close-short">按已付结单</button>'
-          : '<button type="button" class="btn btn-outline btn-xs pend-skip">跳过</button>'}
+          : '<button type="button" class="btn btn-outline btn-xs pend-reject">驳回</button>'}
       </td>
+      <td class="pend-receipt-cell">${receiptCellHtml(r)}</td>
     </tr>`;
   }
   function bindPendingTxRow(tr) {
     tr.dataset.bound = "1";
+    loadReceiptThumb(tr);
     // 员工动过这一行（日期、时间、模式、BANK、REMARK、拆分……）就标脏：后台刷新绝不重画它。
     const markDirty = () => { tr.dataset.dirty = "1"; };
     tr.addEventListener("input", markDirty);
     tr.addEventListener("change", markDirty);
+    const refInput = tr.querySelector(".pend-ref-input");
+    refInput?.addEventListener("change", () => savePendingRef(tr));
+    refInput?.addEventListener("input", () => {
+      syncReceiptViewerRef(tr);
+      renderPendingRefNote(tr); // 改了 OCR 填的值，「自动识别」就不再挂着
+    });
+    // 换了收款户口：重新比 OCR 读出的收款账号。
+    tr.querySelector("select.pend-bank-deposit")?.addEventListener("change", () => renderPendingRefNote(tr));
     // 充值单选「其他渠道…」：这一行的下拉展开成完整列表（只这一行），让人重新选。
     const depositBank = tr.querySelector("select.pend-bank-deposit");
     depositBank?.addEventListener("change", () => {
@@ -1776,6 +2054,7 @@
       } else {
         const approve = tr.querySelector(".pend-approve");
         if (approve) approve.disabled = false;
+        updateDepositSlipGate(tr);
       }
     };
     mode?.addEventListener("change", syncHelp);
@@ -1802,6 +2081,7 @@
       updatePendingSplitState(tr);
     });
     syncHelp();
+    if (refInput) renderPendingRefNote(tr);
   }
   function updatePendingMore() {
     const count = document.getElementById("pending-more-count");
@@ -1832,7 +2112,7 @@
     appendPendingTxRows(window.PENDING_PAGE_SIZE || 50);
   }
   function pendingEmptyRowHtml() {
-    return `<tr class="pending-empty-row"><td colspan="9" class="sheet-empty">${pendingTxAll.length ? "没有匹配的平台单" : "暂无待审批平台单"}</td></tr>`;
+    return `<tr class="pending-empty-row"><td colspan="10" class="sheet-empty">${pendingTxAll.length ? "没有匹配的平台单" : "暂无待审批平台单"}</td></tr>`;
   }
   // 别人审批 / 跳过掉了一行员工正在填的单：不拿掉（填的东西还在，人能看清发生了什么），
   // 标灰、锁住，留一个「移除」。
@@ -1840,7 +2120,7 @@
     if (tr.classList.contains("pend-row-gone")) return;
     tr.classList.add("pend-row-gone");
     tr.querySelectorAll("input, select, button, textarea").forEach((el) => { el.disabled = true; });
-    tr.lastElementChild?.insertAdjacentHTML("beforeend",
+    tr.querySelector(".pend-actions")?.insertAdjacentHTML("beforeend",
       '<span class="pend-gone-note">已被他人处理</span><button type="button" class="btn btn-outline btn-xs pend-dismiss">移除</button>');
   }
   // 后台刷新只做增量，与 renderPendingTx（搜索 / 类型筛选变了时的整块重画）分开：
@@ -1892,11 +2172,38 @@
           const badge = row.querySelector(".pend-platform");
           if (badge) badge.outerHTML = platformBadgeHtml(platformStatus);
         }
+        // 客户后补 / 换了单据：只换单据那一格（员工填了一半的不碰）。
+        const receipt = String(r.attachment_url || "").trim();
+        if ((row.dataset.receipt || "") !== receipt) {
+          row.dataset.receipt = receipt;
+          const old = receiptCache.get(String(r.tx_id));
+          if (old?.src) URL.revokeObjectURL(old.src);
+          receiptCache.delete(String(r.tx_id));
+          // 只换缩略图，REF 框里员工填了一半的不碰。
+          const thumb = row.querySelector(".pend-receipt-cell .pend-receipt");
+          if (thumb) thumb.outerHTML = receiptThumbHtml(r);
+          loadReceiptThumb(row);
+          updateDepositSlipGate(row);
+        }
+        // 单据 REF：OCR 后台填了建议值 / 别的标签页改过，员工没动过 REF 框（值还是上次存下的）就跟着换——
+        // 行里别的格动过（data-dirty）不算，那和 REF 无关。提示每轮按服务端重画。
+        const refInput = row.querySelector(".pend-ref-input");
+        if (refInput) {
+          const serverRef = String(r.slip_ref || "");
+          const untouched = refInput.value === (row.dataset.savedRef ?? "");
+          if (untouched && document.activeElement !== refInput && refInput.value !== serverRef) {
+            refInput.value = serverRef;
+            row.dataset.savedRef = serverRef;
+            syncReceiptViewerRef(row);
+          }
+          renderPendingRefNote(row, r);
+        }
       }
       anchor = row;
       shown += 1;
     }
     pendingTxShown = shown;
+    releaseReceipts(new Set([...txBody.querySelectorAll("tr[data-txid]")].map((row) => row.dataset.txid)));
     const emptyRow = txBody.querySelector("tr.pending-empty-row");
     if (txBody.querySelector("tr[data-txid]")) emptyRow?.remove();
     else if (emptyRow) emptyRow.outerHTML = pendingEmptyRowHtml();
@@ -1904,47 +2211,18 @@
     updatePendingMore();
   }
   let pendingLoadRequest = 0;
-  function loadPendingPanels(opts) {
+  // PAPUA 接单区只有平台订单一页（2026-11-23 去掉「已跳过」：动作只剩审批 / 驳回）。
+  function loadPendingPanels() {
     const request = ++pendingLoadRequest;
-    const firstLoad = intakeCounts == null;
-    return Promise.all([
-      api("/api/banks/pending-tx", { bg: true }),
-      api("/api/banks/pending-tx/skipped?limit=100", { bg: true }),
-    ]).then(([tx, skipped]) => {
+    return api("/api/banks/pending-tx", { bg: true }).then((tx) => {
       if (request !== pendingLoadRequest) return;
       const txRows = tx.rows || [];
-      const skippedRows = skipped.rows || [];
-      intakeCounts = [txRows.length, skippedRows.length];
+      intakeCounts = [txRows.length];
       intakeLoadedAt = Date.now();
-      setPendingTabCounts(txRows.length, skippedRows.length);
-      const activeTab = document.querySelector(".pending-tab.active")?.dataset.tab || "tx";
-      if (firstLoad) switchPendingTab(txRows.length || !skippedRows.length ? "tx" : "skipped", { silent: true });
-      else switchPendingTab(activeTab, { silent: true });
-
+      setPendingTabCounts(txRows.length);
+      switchPendingTab("tx", { silent: true });
       pendingTxAll = txRows;
       syncPendingTx();
-
-      // 已跳过这一页没有输入框，整块重画即可；数据没变就不碰（按钮别在人点下去之前被换掉）。
-      const skippedBody = document.getElementById("pending-skipped-rows");
-      if (skippedBody && gateRender("pending-skipped", opts, skippedRows)) {
-        skippedBody.innerHTML = skippedRows.map((r) => {
-          const skippedName = ledgerNameText(r.name);
-          return `
-          <tr data-txid="${esc(r.tx_id)}">
-            <td><span translate="no">${esc(r.tx_type)}</span>${platformBadgeHtml(r.platform_status)}</td>
-            <td class="mono">${esc(String(r.tx_time || "").slice(0, 16))}</td>
-            <td class="mono" translate="no">${esc(r.tx_id)}</td>
-            <td translate="no">${esc(r.username)} / ${esc(skippedName)}</td>
-            <td class="num-col">${fmt(r.amount)}</td>
-            <td class="mono">${esc(window.sqlUtcToSydney(r.decided_at))}</td>
-            <td>${esc(r.decided_by || "")}</td>
-            <td>
-              <button type="button" class="btn btn-success btn-xs pend-restore">恢复</button>
-              <button type="button" class="btn btn-danger btn-xs pend-delete">删除</button>
-            </td>
-          </tr>`;
-        }).join("") || '<tr><td colspan="8" class="sheet-empty">暂无已跳过的平台单</td></tr>';
-      }
     });
   }
   function addPendingSplitRow(tr, values = {}) {
@@ -2282,7 +2560,6 @@
     pendingTxShown = 0;
     const txBody = document.getElementById("pending-tx-rows");
     if (txBody) txBody.innerHTML = "";
-    renderGate.remember("pending-skipped", null); // 下一轮无论数据是什么都重画已跳过
   }
 
   document.addEventListener("DOMContentLoaded", () => {
@@ -2564,6 +2841,7 @@
     document.getElementById("pending-search")?.addEventListener("input", renderPendingTx);
     document.getElementById("pending-type")?.addEventListener("change", renderPendingTx);
     document.getElementById("pending-more-btn")?.addEventListener("click", () => appendPendingTxRows(window.PENDING_PAGE_SIZE || 50));
+    setupReceiptViewer();
     document.getElementById("pending-tx-rows")?.addEventListener("click", (e) => {
       const tr = e.target.closest("tr[data-txid]");
       if (!tr) return;
@@ -2573,24 +2851,32 @@
         syncPendingTx();
         return;
       }
-      if (e.target.closest(".pend-skip")) {
+      // 驳回（PAPUA 接单区只有审批 / 驳回，2026-11-23）：盘方还没处理的单先在盘方驳回，再记本地。
+      // 原因会写进盘方那张单的备注（前 100 字）。驳回不能撤回，所以没有「已跳过」那种恢复。
+      const rejectBtn = e.target.closest(".pend-reject");
+      if (rejectBtn) {
+        if (rejectBtn.disabled) return;
         requestOperationReason({
-          title: "跳过平台单",
-          description: "请记录暂不处理这笔平台单的原因。今天内可在「已跳过」恢复；过了今天自动过期，无法恢复，这笔钱也不会入账。",
+          title: "驳回平台单",
+          description: "驳回后盘方这张单同步驳回，这笔钱不会入账，驳回后不能撤回。原因会写进盘方的备注。",
           target: `平台交易 ${txId}`,
-          confirmLabel: "确认跳过",
+          confirmLabel: "确认驳回",
         }).then((reason) => {
           if (!reason) return null;
-          return api(`/api/banks/pending-tx/${encodeURIComponent(txId)}/skip`, {
+          rejectBtn.disabled = true;
+          return api(`/api/banks/pending-tx/${encodeURIComponent(txId)}/reject`, {
             method: "POST",
             body: JSON.stringify({ reason }),
-          }).then(() => {
+          }).then((result) => {
             // 先拿掉这一行：它是员工自己动过的（脏行），不拿掉会被刷新当成「已被他人处理」。
             tr.remove();
-            showToast("已跳过，今天内可在「已跳过」恢复", { tone: "success" });
+            showToast(result && result.platform_synced ? "已驳回，平台已同步驳回" : "已驳回", { tone: "success" });
             loadPendingPanels();
             refreshPendingBadge();
           });
+        }).catch((err) => {
+          rejectBtn.disabled = false;
+          showToast(err.message || "驳回失败", { tone: "error" });
         });
         return;
       }
@@ -2645,6 +2931,16 @@
         // 空白行已经被忽略；自付走 self_rows（可多户），协助方走 splits。
         Object.assign(body, pendingSplitAllocation(tr).body);
       }
+      // 充值进银行必须有 REF（服务端才是闸，这里只是早点提示）。
+      const refInput = tr.querySelector(".pend-ref-input");
+      if (refInput && mode === "bank") {
+        if (!refInput.value.trim()) {
+          showToast("请填写单据上的 REF", { tone: "error" });
+          refInput.focus();
+          return;
+        }
+        body.slip_ref = refInput.value;
+      }
       // 接单区常驻页面，连点两下的机会比弹窗多：请求在途时锁住这一行的审批按钮。
       approveBtn.disabled = true;
       api(`/api/banks/pending-tx/${encodeURIComponent(txId)}/approve`, {
@@ -2661,43 +2957,10 @@
       }).catch((err) => {
         approveBtn.disabled = false;
         if (mode === "split") updatePendingSplitState(tr);
+        else updateDepositSlipGate(tr);
+        // REF / 单据被拦（重复、格式、缺单据）：原因也挂在 REF 框下面，toast 一闪就没了。
+        if (refInput && /REF|单据/.test(err.message || "")) renderPendingRefNote(tr, pendingRowData(tr), err.message);
         showToast(err.message || "审批失败", { tone: "error" });
-      });
-    });
-    document.getElementById("pending-skipped-rows")?.addEventListener("click", (e) => {
-      const restore = e.target.closest(".pend-restore");
-      const remove = e.target.closest(".pend-delete");
-      if (!restore && !remove) return;
-      const tr = (restore || remove).closest("tr[data-txid]");
-      const txId = tr?.dataset.txid || "";
-      if (!txId) return;
-      if (restore) {
-        requestOperationReason({
-          title: "恢复待处理",
-          description: "平台单会重新出现在待处理列表。",
-          target: `平台交易 ${txId}`,
-          confirmLabel: "确认恢复",
-        }).then((reason) => {
-          if (!reason) return null;
-          return api(`/api/banks/pending-tx/${encodeURIComponent(txId)}/restore`, {
-            method: "POST",
-            body: JSON.stringify({ reason }),
-          }).then(() => { showToast("已恢复到待处理", { tone: "success" }); loadPendingPanels(); refreshPendingBadge(); });
-        });
-        return;
-      }
-      requestOperationReason({
-        title: "删除已跳过平台单",
-        description: "删除后当天不能再恢复，请说明原因。",
-        target: `平台交易 ${txId}`,
-        confirmLabel: "确认删除",
-      }).then((reason) => {
-        if (!reason) return null;
-        return api(`/api/banks/pending-tx/${encodeURIComponent(txId)}/skipped`, {
-          method: "DELETE",
-          body: JSON.stringify({ reason }),
-        }).then(() => { showToast("已删除跳过记录", { tone: "success" }); loadPendingPanels(); refreshPendingBadge(); })
-          .catch((err) => showToast(err.message || "删除失败", { tone: "error" }));
       });
     });
     document.getElementById("sheet-transfer-btn")?.addEventListener("click", () => openTransferModal());

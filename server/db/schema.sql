@@ -97,10 +97,13 @@ CREATE TABLE IF NOT EXISTS bank_ledger (
   remark TEXT NOT NULL DEFAULT '',
   auto_generated INTEGER NOT NULL DEFAULT 0,
   transfer_group_id TEXT NOT NULL DEFAULT '',
+  -- 充值单据上的 REF（lib/slipRef.js）：规范化后存，同公司 deposit 不能重复。老流水为空。
+  slip_ref TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS idx_ledger_bank_id ON bank_ledger(bank_account_id);
+-- idx_ledger_slip_ref 由 init.js 的迁移建：本文件每次启动都在迁移之前跑，老库那时还没有 slip_ref 列。
 CREATE INDEX IF NOT EXISTS idx_ledger_company ON bank_ledger(company_id);
 CREATE INDEX IF NOT EXISTS idx_ledger_tx_id ON bank_ledger(tx_id);
 CREATE INDEX IF NOT EXISTS idx_ledger_time ON bank_ledger(entry_time);
@@ -125,6 +128,7 @@ CREATE TABLE IF NOT EXISTS bank_ledger_deleted (
   remark TEXT NOT NULL DEFAULT '',
   auto_generated INTEGER NOT NULL DEFAULT 0,
   transfer_group_id TEXT NOT NULL DEFAULT '',
+  slip_ref TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL DEFAULT '',
   updated_at TEXT NOT NULL DEFAULT '',
   deleted_at TEXT NOT NULL DEFAULT (datetime('now')),
@@ -227,6 +231,19 @@ CREATE TABLE IF NOT EXISTS bank_tx_pending (
   decided_at TEXT,
   decided_by TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  platform_status TEXT NOT NULL DEFAULT '',
+  attachment_url TEXT NOT NULL DEFAULT '',
+  slip_ref TEXT NOT NULL DEFAULT '',
+  slip_ref_source TEXT NOT NULL DEFAULT '',
+  ocr_status TEXT NOT NULL DEFAULT '',
+  ocr_attachment_url TEXT NOT NULL DEFAULT '',
+  ocr_attempts INTEGER NOT NULL DEFAULT 0,
+  ocr_error TEXT NOT NULL DEFAULT '',
+  ocr_ref TEXT NOT NULL DEFAULT '',
+  ocr_amount TEXT NOT NULL DEFAULT '',
+  ocr_account TEXT NOT NULL DEFAULT '',
+  ocr_ref_conf INTEGER NOT NULL DEFAULT -1,
+  ocr_at TEXT NOT NULL DEFAULT '',
   UNIQUE(company_id, tx_id)
 );
 

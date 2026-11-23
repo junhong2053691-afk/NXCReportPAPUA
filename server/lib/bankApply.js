@@ -22,6 +22,7 @@ const {
   runAtomic,
   systemActor,
 } = require("./auditLog");
+const { requiredSlipRefForApproval, withPendingSlipRefFlags } = require("./slipRef");
 
 // PAPUA 2026-11-18 起不再区分渠道类型（原 payment_gateway / ghost / nominee）：新建一律 nominee，
 // 接口不再接受 account_kind，启动迁移把老数据也归成 nominee。
@@ -299,13 +300,15 @@ function logAccountEvent(db, { companyId, bankAccountId, event, note, user }) {
 }
 
 function insertLedger(db, row) {
+  // 单据 REF（lib/slipRef.js）只有充值审批进银行时才有；没有就不写这一列（默认空串）。
+  const slipRef = String(row.slip_ref || "");
   const result = db
     .prepare(
       `INSERT INTO bank_ledger
         (bank_account_id, company_id, entry_time, tx_id, status, amount_in, amount_out,
          help_amount, trf_amount, bank_acc, username, name, c_status, other_info, remark,
-         auto_generated, transfer_group_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         auto_generated, transfer_group_id${slipRef ? ", slip_ref" : ""})
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${slipRef ? ", ?" : ""})`
     )
     .run(
       Number(row.bank_account_id || 0),
@@ -324,7 +327,8 @@ function insertLedger(db, row) {
       String(row.other_info || ""),
       String(row.remark || ""),
       row.auto_generated ? 1 : 0,
-      String(row.transfer_group_id || "")
+      String(row.transfer_group_id || ""),
+      ...(slipRef ? [slipRef] : [])
     );
   const id = result.lastInsertRowid;
   if (row.bank_account_id) refreshBankBalance(db, Number(row.bank_account_id));
@@ -496,12 +500,14 @@ function closePendingShort(db, companyId, txId, actor, reason) {
 // 平台待审时就进了接单区、在这里被跳过（之后过期 / 被删），后来却在盘方完成了的单：盘方已经给会员
 // 上分 / 出款，本地却停在 skipped / expired / deleted，永远不会再进接单区——钱就漏记了。所以盘方一完成，
 // 只要本地还没入过账（bank_balance_log 没有它），就放回待处理并留系统审计。
-// 只认 platform_status = 'PENDING' 的行：开关关着时进队的单本来就是已完成，跳过它是员工的决定，不翻出来。
+// 只认盘方还没结果（PENDING / PROCESSING）的行：开关关着时进队的单本来就是已完成，不处理它是员工的决定，不翻出来。
+// rejected：直连关着时的驳回只记本地（盘方仍待审），之后要是在盘方后台被审成完成，同样得放回来。
 function reopenPlatformCompletedPending(db, companyId, txId) {
   const row = db
     .prepare(
       `SELECT * FROM bank_tx_pending
-       WHERE company_id = ? AND tx_id = ? AND platform_status = 'PENDING' AND state IN ('skipped', 'expired', 'deleted')`
+       WHERE company_id = ? AND tx_id = ? AND platform_status IN ('PENDING', 'PROCESSING')
+         AND state IN ('skipped', 'expired', 'deleted', 'rejected')`
     )
     .get(companyId, txId);
   if (!row) return null;
@@ -535,8 +541,14 @@ function enqueuePendingTx(db, companyId, mappedTxs) {
   if (!mappedTxs?.length) return 0;
   const ins = db.prepare(
     `INSERT OR IGNORE INTO bank_tx_pending
-      (company_id, tx_id, tx_type, amount, username, name, tx_time, state, platform_status)
-     VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)`
+      (company_id, tx_id, tx_type, amount, username, name, tx_time, state, platform_status, attachment_url)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`
+  );
+  // 客户的付款单据可能晚于下单才传上来（先下单、再补截图），已在队里的单每轮跟盘方对一次：
+  // 补上空的、盘方换了图也跟着换；盘方这一轮没给图则保留旧的。不碰 state，不写审计——这是展示用的附件，不是账。
+  const refreshAttachment = db.prepare(
+    `UPDATE bank_tx_pending SET attachment_url = ?
+     WHERE company_id = ? AND tx_id = ? AND attachment_url <> ?`
   );
   const markCompleted = db.prepare(
     `UPDATE bank_tx_pending SET platform_status = 'COMPLETED'
@@ -546,7 +558,7 @@ function enqueuePendingTx(db, companyId, mappedTxs) {
   // 和 transactions / 报表用同一个数。付过一部分的不动（改了会让已付 / 还差错乱），由人核对。
   const earlyPending = db.prepare(
     `SELECT amount FROM bank_tx_pending
-     WHERE company_id = ? AND tx_id = ? AND state = 'pending' AND platform_status = 'PENDING'`
+     WHERE company_id = ? AND tx_id = ? AND state = 'pending' AND platform_status IN ('PENDING', 'PROCESSING')`
   );
   const refreshAmount = db.prepare("UPDATE bank_tx_pending SET amount = ? WHERE company_id = ? AND tx_id = ?");
   let n = 0;
@@ -565,6 +577,8 @@ function enqueuePendingTx(db, companyId, mappedTxs) {
       }
       markCompleted.run(companyId, t.id);
     }
+    const attachment = String(t.attachment_url || "").trim();
+    if (attachment) refreshAttachment.run(attachment, companyId, t.id, attachment);
     const logged = db.prepare("SELECT 1 FROM bank_balance_log WHERE tx_id = ?").get(t.id);
     if (logged) continue;
     const txTime = normalizeSqlDateTime(t.created_at) || nowSql();
@@ -576,7 +590,8 @@ function enqueuePendingTx(db, companyId, mappedTxs) {
       t.username || "",
       cleanLedgerName(t.name),
       txTime,
-      platformStatus
+      platformStatus,
+      attachment
     );
     if (info.changes) n += 1;
   }
@@ -584,7 +599,7 @@ function enqueuePendingTx(db, companyId, mappedTxs) {
 }
 
 function listPendingTx(db, companyId) {
-  return db
+  const rows = db
     .prepare(
       `SELECT p.*, ${PAID_FOR_PENDING_SQL} AS paid_amount FROM bank_tx_pending p
        WHERE p.company_id = ? AND p.state = 'pending'
@@ -592,6 +607,7 @@ function listPendingTx(db, companyId) {
     )
     .all(companyId)
     .map(withPaidAmounts);
+  return withPendingSlipRefFlags(db, companyId, rows);
 }
 
 // 跳过的单按**跳过的那一天**（实例时区）过期：当天跳过的当天都能在「已跳过」恢复，过了
@@ -765,13 +781,17 @@ function prepareApproval(db, companyId, txId, body) {
     if (!bank) throw Object.assign(new Error("银行账户无效、已封禁或已归档"), { status: 400 });
   }
 
+  // 单据 REF（CONTEXT.md「单据 REF」）：充值进银行必须有单据、有 REF、不重复。放在预检里，
+  // 盘方回写之前就拦下；approvePendingTx 在写账前同步再跑一遍，两次之间插不进别的审批。
+  const slipRef = requiredSlipRefForApproval(db, pending, mode, body.slip_ref);
+
   // 这次审批会不会把单关掉：拆分调钱只有付满那一批才关，别的模式一次关。
   const closes = mode === "help_split" ? paidCents + splitBatchCents >= cents(pending.amount) : true;
-  return { pending, mode, remark, paidCents, entryTime, splitRows, splitSelfRows, splitBatchCents, closes };
+  return { pending, mode, remark, paidCents, entryTime, splitRows, splitSelfRows, splitBatchCents, closes, slipRef };
 }
 
 function approvePendingTx(db, companyId, txId, body, actor) {
-  const { pending, mode, remark, paidCents, entryTime, splitRows, splitSelfRows, splitBatchCents } =
+  const { pending, mode, remark, paidCents, entryTime, splitRows, splitSelfRows, splitBatchCents, slipRef } =
     prepareApproval(db, companyId, txId, body);
   const approvedBy = actorUsername(actor);
 
@@ -956,6 +976,7 @@ function approvePendingTx(db, companyId, txId, body, actor) {
       name: pending.name,
       remark,
       auto_generated: 1,
+      slip_ref: slipRef,
     });
     markBalanceLog(db, bankId, pending.tx_id, pending.amount);
     db.prepare(
@@ -963,6 +984,10 @@ function approvePendingTx(db, companyId, txId, body, actor) {
         approved_entry_time=?, approved_at=datetime('now'), approved_by=?,
         decided_at=datetime('now'), decided_by=? WHERE id=?`
     ).run(bankId, entryTime, approvedBy, approvedBy, pending.id);
+    // 实际入账的 REF 记回待审单（请求带的可能和草稿不同）。没有 REF 的单不碰这一列。
+    if (slipRef) {
+      db.prepare("UPDATE bank_tx_pending SET slip_ref = ? WHERE id = ?").run(slipRef, pending.id);
+    }
     finishAudit([ledger], "bank");
     return { ledger, pending };
   });
@@ -995,6 +1020,54 @@ function skipPendingTx(db, companyId, txId, actor, reason) {
       reason,
       before: pickFields(pending, PENDING_FIELDS),
       after: pickFields(saved, PENDING_FIELDS),
+      refs: pendingRefs(saved),
+    });
+    return saved;
+  });
+}
+
+// 驳回（PAPUA 接单区只有「审批 / 驳回」，2026-11-23 用户要求，取代跳过 / 已跳过）。
+// prepareReject 只读预检：网络请求（盘方驳回）在它和 rejectPendingTx 之间、事务之外发。
+function prepareReject(db, companyId, txId) {
+  const pending = db
+    .prepare("SELECT * FROM bank_tx_pending WHERE company_id = ? AND tx_id = ? AND state = 'pending'")
+    .get(companyId, txId);
+  if (!pending) throw Object.assign(new Error("找不到这张待处理的单（可能已被别人处理）"), { status: 404 });
+  // 付过一部分的提现：钱已经出去了，驳回会让盘方退款、本地却留着流水。只能按已付结单。
+  const paid = pending.tx_type === "WITHDRAW" ? paidCentsForTx(db, companyId, txId) : 0;
+  if (paid > 0) {
+    throw Object.assign(new Error(`这张单已付 ${(paid / 100).toFixed(2)}，不能驳回；请按已付结单`), { status: 400 });
+  }
+  return { pending };
+}
+
+/**
+ * 本地记驳回：state = 'rejected'（接单区与所有计数都不再看见它，也不会过期 / 恢复）。
+ * opts.platformStatus：盘方确认后的状态（REJECTED / CANCELLED），不传则保留原值（直连关着、或盘方本就已完成）。
+ * opts.allowSkipped：盘方已确认驳回时，后台补查可能抢先把这张单自动跳过了，照样改成 rejected。
+ */
+function rejectPendingTx(db, companyId, txId, actor, reason, opts = {}) {
+  const states = opts.allowSkipped ? "('pending', 'skipped')" : "('pending')";
+  return runAtomic(db, () => {
+    const pending = db
+      .prepare(`SELECT * FROM bank_tx_pending WHERE company_id = ? AND tx_id = ? AND state IN ${states}`)
+      .get(companyId, txId);
+    if (!pending) throw Object.assign(new Error("找不到这张待处理的单（可能已被别人处理）"), { status: 404 });
+    const platformStatus = opts.platformStatus || pending.platform_status;
+    db.prepare(
+      `UPDATE bank_tx_pending SET state = 'rejected', platform_status = ?, decided_at = datetime('now'), decided_by = ? WHERE id = ?`
+    ).run(platformStatus, actorUsername(actor), pending.id);
+    const saved = db.prepare("SELECT * FROM bank_tx_pending WHERE id = ?").get(pending.id);
+    appendAuditEvent(db, {
+      companyId,
+      action: "pending.rejected",
+      source: "user",
+      actor: auditActorValue(actor),
+      summary: opts.platformStatus ? `驳回平台单 ${pending.tx_id}（平台已同步驳回）` : `驳回平台单 ${pending.tx_id}（只记本地）`,
+      reason,
+      before: pickFields(pending, PENDING_FIELDS),
+      after: pickFields(saved, PENDING_FIELDS),
+      metadata: { platform_status: platformStatus, platform_synced: Boolean(opts.platformStatus) },
       refs: pendingRefs(saved),
     });
     return saved;
@@ -1536,6 +1609,8 @@ module.exports = {
   settleSplitPendingAfterRestore,
   PAID_FOR_PENDING_SQL,
   skipPendingTx,
+  prepareReject,
+  rejectPendingTx,
   restoreSkippedPendingTx,
   deleteSkippedPendingTx,
   submitTransfer,

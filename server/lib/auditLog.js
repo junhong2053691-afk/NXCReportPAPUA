@@ -24,7 +24,7 @@ const LEDGER_FIELDS = [
   "id", "bank_account_id", "company_id", "entry_time", "tx_id", "status",
   "amount_in", "amount_out", "help_amount", "trf_amount", "bank_acc",
   "username", "name", "c_status", "other_info", "remark", "auto_generated",
-  "transfer_group_id", "created_at", "updated_at",
+  "transfer_group_id", "slip_ref", "created_at", "updated_at",
 ];
 
 const BANK_ACCOUNT_FIELDS = [
@@ -40,7 +40,7 @@ const PENDING_FIELDS = [
   "id", "company_id", "tx_id", "tx_type", "amount", "username", "name",
   "tx_time", "state", "bank_account_id", "approve_mode", "c_status",
   "approved_entry_time", "approved_at", "approved_by", "decided_at", "decided_by",
-  "created_at", "platform_status",
+  "created_at", "platform_status", "slip_ref",
 ];
 
 const TRANSACTION_AUDIT_FIELDS = [

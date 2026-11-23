@@ -50,12 +50,45 @@
 >     调 `/transactions/update` 标 COMPLETED → 本地写账」。**盘方确认前本地一分钱不入账**；
 >     盘方回错或结果不明（超时）就按单号查真实状态再决定（已完成照常入账、驳回 / 取消 409、仍待审 502 可重试——
 >     盘方「已处理的单不能再改」，重试不会重复上分）。**拆分调钱第一批就回写**，把盘方单锁住，免得付了一半
->     被客户取消 / 被驳回退款。回写进行中同一张单**不许跳过 / 删除**（409）。
+>     被客户取消 / 被驳回退款。回写进行中同一张单**不许驳回 / 删除**（409）。
 >     盘方已驳回 / 取消的单任何时候都不许审批（按已付结单可以，钱已付出去一部分）。
 >     直连**关掉后**，队里平台仍是 PENDING 的单审批 / 结单一律 409（要先去盘方后台审），绝不只记本地账。
 >   - 回写用 `platform.js` 的 `apiCallOnce`（只打一次、不自动重试、结果分 denied / rejected / unknown），
 >     **不能用 `apiCall`**：它对非 SUCCESS 退避重试 4 次。网络请求一律在 `runAtomic` 之外。
->   - 跳过**不会**驳回盘方的单（平台上它一直待审，要人去盘方后台驳回）。测试 `platform-pending.test.js`。
+>   - **接单区只有「审批 / 驳回」（2026-11-23 用户要求，取代跳过 / 已跳过）**：「已跳过」页签与跳过按钮都去掉了
+>     （`/skip` `/restore` `/skipped` 接口还在，页面不再调用）。驳回 = `POST /pending-tx/:txId/reject`，原因必填、
+>     写进盘方备注（前 100 字）；顺序同审批「`prepareReject` 预检 → `rejectOnPlatform` 调 `/transactions/update`
+>     status=REJECTED → `rejectPendingTx` 记本地 `state='rejected'`」，盘方确认前本地不动；盘方回错就按单号查
+>     （已驳回 / 取消照样记本地、已完成 409、仍未处理 502）。直连关着、或盘方本就已完成 / 驳回的单只记本地；
+>     直连关着时驳回的单若之后在盘方被审成完成，`reopenPlatformCompletedPending` 照样放回待处理。付过钱的提现不能驳回。
+>   - **`PROCESSING`**（文档没写，盘方后台有人点开单子时的状态）按「还没结果」处理（`PLATFORM_OPEN`）：
+>     审批 / 驳回都先回写盘方，补查继续查，接单区挂「平台处理中」小标。测试 `platform-pending.test.js`。
+> - **接单区放大 + 客户单据（2026-11-23 用户要求）**：接单区挪到交易页工具栏下面、渠道列表与今日报表**之前**；
+>   ≥701 每张单是两行卡片（701–1180 四行），最左是客户付款单据缩略图，点开 `#receipt-viewer` 看大图。
+>   单据地址 = 盘方 `details.slip`（`sync.js` 的 `attachmentUrlFromTransaction`），存 `bank_tx_pending.attachment_url`，
+>   `enqueuePendingTx` 每轮跟盘方对（后补 / 换图跟着换，没给图不清掉）。图由 `GET /api/banks/pending-tx/:txId/receipt`
+>   **服务端代取**（`lib/pendingReceipt.js`：只放行位图、不认内网地址、≤10MB），前端 fetch + `companyHeaders()` 做成 `blob:`——
+>   `<img src>` 带不了 `X-Company-Id`，CSP 也只放行 `img-src 'self' data: blob:`。**别放行 SVG**（blob: 继承本站源）。
+>   行里第 9 格审批 / 跳过带 `pend-actions` 类、第 10 格是单据：找审批格用 `.pend-actions`，别再用 `lastElementChild`。
+>   测试 `pending-receipt.test.js`。
+> - **单据 REF（2026-11-23 用户要求，`lib/slipRef.js`，规矩见 `CONTEXT.md`「单据 REF」）**：充值审批进银行（MODE 本户）
+>   必须有单据图（否则 409 `SLIP_REQUIRED`）、必须填 REF；REF 规范化（大写、去空格 / `-` / `/`，4～40 位字母数字）后
+>   同公司 deposit 查重（409 `SLIP_REF_DUPLICATE`）。REDEP 与提现不管。草稿存 `bank_tx_pending.slip_ref`
+>   （`PUT /pending-tx/:txId/slip-ref`），入账写 `bank_ledger.slip_ref`；交易记录页 REF 列在 GRID_FIELDS **最后**
+>   （手机卡片 CSS 按 nth-child 定位前 13 格）。`insertLedger` / `archiveDeletedLedger` 只在有 REF 时才写这一列，
+>   老测试夹具没有它也能跑。测试 `slip-ref.test.js`、`slip-ref-routes.test.js`。
+>   **OCR**：`services/slipOcr.js` 后台队列（本地 `tesseract.js`，单据不出服务器）把 REF 填成建议值
+>   （`slip_ref_source='ocr'`，手填的 `manual` 绝不覆盖），金额 / 收款账号存 `bank_tx_pending.ocr_*` 供接单区比对；
+>   抓字段规则在 `lib/slipOcr.js`（只认 16 位 REF）。模型首次使用从 jsdelivr 下到 state 目录（`*.traineddata` 已 gitignore），
+>   **生产机要能连外网一次**，或预先把 `eng.traineddata` 放进 state 目录。`config.json` 的 `"slipOcr": false` 可关。
+>   原型与识别率实验在分支 `prototype/slip-ocr`。测试 `slip-ocr.test.js`。
+> - **C STATUS 按选项自动收起（2026-11-23 用户要求：PAPUA 很少用）**：公司在 `bank_c_status_options` 里一个选项都没有
+>   （且当天没有 C STATUS 报表行 / 对平告警 / 流水）就收起来，规则只有 `bank-common.js` 的 `BC.usesCStatus` 一份；
+>   在支付设置里加一个选项就自动回来。只管显示，**后端口径、对平、月报、Telegram 都不动**。页面在 `body` 上切
+>   `no-cstatus`，CSS 收起：调钱弹窗的 C STATUS 栏与说明、拆分调钱的协助方、交易记录页 C STATUS 列（只 `display:none`，
+>   单元格留着，手机卡片按 nth-child 定位）；提现 MODE 的「调钱」与转出余额的「别家公司」由 JS 去掉（`<option>` CSS 藏不稳）。
+>   **交易页右栏只留 REPORT**：C STATUS 面板桌面上也收进 `#cstatus-drawer`，由报表标题旁的按钮打开（原版只有 ≤700 这样）。
+>   测试 `cstatus-visibility.test.js`。
 > - 下文提到的生产机、`deploy/`、`DEPLOY.md`、`config.prod.json` 都是**原版 NXC Report 的**。
 >   PAPUA 上线前另定服务器与路径，**别照着把 PAPUA 部署到原版那台机器**（`/opt/trader-dashboard`、
 >   `/var/lib/trader-dashboard`、R2 桶名都会撞）。

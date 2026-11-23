@@ -24,6 +24,8 @@ const {
   approvePendingTx,
   prepareCloseShort,
   closePendingShort,
+  prepareReject,
+  rejectPendingTx,
   splitPendingForRow,
   settleSplitPendingAfterRestore,
   skipPendingTx,
@@ -54,14 +56,22 @@ const { listCompaniesForUser, hasCompanyAccess } = require("../lib/userAccess");
 const { setLiveReceiving } = require("../lib/bankLiveReceiving");
 const { crossCompanyPending } = require("../lib/crossCompanyPending");
 const { appealDeposits } = require("../lib/appealExport");
+const { fetchReceipt } = require("../lib/pendingReceipt");
+const {
+  savePendingSlipRef,
+  resolveLedgerSlipRef,
+  restoreSlipRefConflict,
+  conflictMessage,
+} = require("../lib/slipRef");
 const {
   needsPlatformWriteback,
   platformApprovalProblem,
   completeOnPlatform,
+  rejectOnPlatform,
   isPlatformWritebackInflight,
 } = require("../lib/platformPending");
 
-const WRITEBACK_INFLIGHT_MSG = "这张单正在提交到平台审批，请等它完成再操作";
+const WRITEBACK_INFLIGHT_MSG = "这张单正在提交到平台，请等它完成再操作";
 const { requireAdmin } = require("../middleware");
 const {
   BANK_ACCOUNT_FIELDS,
@@ -378,6 +388,35 @@ router.get("/pending-tx", (req, res) => {
   res.json({ rows, count: rows.length });
 });
 
+// 客户付款单据（lib/pendingReceipt.js）：服务端代取盘方 CDN 上的图。按本公司 + 单号查，
+// 别家的单号查不到（404），所以 operator 只能看自己被授权公司的单据。
+router.get("/pending-tx/:txId/receipt", async (req, res) => {
+  const cid = companyId(req);
+  const row = getDb()
+    .prepare("SELECT attachment_url FROM bank_tx_pending WHERE company_id = ? AND tx_id = ?")
+    .get(cid, String(req.params.txId || ""));
+  if (!row) return res.status(404).json({ error: "找不到这张单" });
+  try {
+    const { contentType, body } = await fetchReceipt(row.attachment_url);
+    res.set("Content-Type", contentType);
+    res.set("Cache-Control", "private, max-age=3600");
+    res.send(body);
+  } catch (e) {
+    res.status(e.status || 502).json({ error: e.message || "取不到单据图片" });
+  }
+});
+
+// 接单区存单据 REF 草稿（lib/slipRef.js）。员工填完就存，换标签页 / 刷新不丢，
+// 两张待审单同 REF 的提示也靠它。不写审计：审批时 pending.approved 的审计带着最终的 REF。
+router.put("/pending-tx/:txId/slip-ref", (req, res) => {
+  try {
+    const row = savePendingSlipRef(getDb(), companyId(req), req.params.txId, (req.body || {}).slip_ref);
+    res.json({ row });
+  } catch (e) {
+    res.status(e.status || 500).json({ error: e.message, code: e.code });
+  }
+});
+
 router.get("/pending-tx/skipped", (req, res) => {
   const cid = companyId(req);
   const rows = listSkippedPendingTx(getDb(), cid, req.query.limit);
@@ -414,7 +453,7 @@ router.post("/pending-tx/:txId/approve", async (req, res) => {
     }
     res.json(platform ? { ...result, platform_status: platform.status, platform_via: platform.via } : result);
   } catch (e) {
-    res.status(e.status || 500).json({ error: e.message });
+    res.status(e.status || 500).json({ error: e.message, ...(e.code ? { code: e.code } : {}) });
   }
 });
 
@@ -441,6 +480,39 @@ router.post("/pending-tx/:txId/close-short", async (req, res) => {
       throw e;
     }
     res.json(platform ? { row, platform_status: platform.status, platform_via: platform.via } : { row });
+  } catch (e) {
+    res.status(e.status || 500).json({ error: e.message });
+  }
+});
+
+// 驳回（PAPUA，2026-11-23 用户要求：接单区只有审批 / 驳回，按哪个盘方就跟着哪个）。
+// 顺序与审批一样「本地预检 → 盘方驳回 → 本地记账」：盘方确认之前本地不动。
+// 盘方上还没结果、但直连关着的单只记本地（盘方之后若审成完成，同步会把它放回待处理）；
+// 盘方已驳回 / 取消 / 已完成的单不再打盘方，直接记本地。
+router.post("/pending-tx/:txId/reject", async (req, res) => {
+  try {
+    const db = getDb();
+    const cid = companyId(req);
+    if (isPlatformWritebackInflight(cid, req.params.txId)) {
+      return res.status(409).json({ error: WRITEBACK_INFLIGHT_MSG });
+    }
+    const actor = actorFromRequest(req);
+    const reason = requireReason(req.body);
+    const { pending } = prepareReject(db, cid, req.params.txId);
+    const platform = needsPlatformWriteback(db, cid, pending)
+      ? await rejectOnPlatform(cid, pending, actorName(actor), reason)
+      : null;
+    let row;
+    try {
+      row = rejectPendingTx(db, cid, req.params.txId, actor, reason, {
+        platformStatus: platform?.status || "",
+        allowSkipped: Boolean(platform),
+      });
+    } catch (e) {
+      if (platform) e.message = `平台已驳回，但本地记录失败：${e.message}`;
+      throw e;
+    }
+    res.json({ row, platform_status: row.platform_status, platform_synced: Boolean(platform) });
   } catch (e) {
     res.status(e.status || 500).json({ error: e.message });
   }
@@ -798,13 +870,15 @@ function runAtomic(db, fn) {
 }
 
 function archiveDeletedLedger(db, row, user) {
+  // 单据 REF 只有一部分 deposit 有；没有就不写这一列（默认空串）。
+  const slipRef = String(row.slip_ref || "");
   const result = db.prepare(`
     INSERT INTO bank_ledger_deleted
       (original_id, bank_account_id, company_id, entry_time, tx_id, status,
        amount_in, amount_out, help_amount, trf_amount, bank_acc, username, name,
        c_status, other_info, remark, auto_generated, transfer_group_id,
-       created_at, updated_at, deleted_by)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       created_at, updated_at, deleted_by${slipRef ? ", slip_ref" : ""})
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${slipRef ? ", ?" : ""})
   `).run(
     row.id,
     row.bank_account_id,
@@ -826,7 +900,8 @@ function archiveDeletedLedger(db, row, user) {
     row.transfer_group_id || "",
     row.created_at || "",
     row.updated_at || "",
-    user || ""
+    user || "",
+    ...(slipRef ? [slipRef] : [])
   );
   return result.lastInsertRowid;
 }
@@ -1024,9 +1099,22 @@ router.put("/ledger/:id", (req, res) => {
     if (!normalizedEntryTime) return res.status(400).json({ error: "入账日期或时间无效" });
   }
 
+  // 单据 REF（lib/slipRef.js）：规范化、查重；有 REF 的 deposit 不能清空。没动就不写这一栏。
+  let slipRef;
+  try {
+    slipRef = resolveLedgerSlipRef(db, cid, existing, {
+      status: req.body.status !== undefined ? nextStatus : existing.status,
+      raw: req.body.slip_ref,
+    });
+  } catch (e) {
+    return res.status(e.status || 400).json({ error: e.message, code: e.code });
+  }
+  delete req.body.slip_ref;
+  if (slipRef !== undefined) req.body.slip_ref = slipRef;
+
   const allowed = [
     "entry_time", "tx_id", "status", "amount_in", "amount_out", "help_amount", "trf_amount",
-    "bank_acc", "username", "name", "c_status", "other_info", "remark", "bank_account_id",
+    "bank_acc", "username", "name", "c_status", "other_info", "remark", "bank_account_id", "slip_ref",
   ];
   const sets = [];
   const vals = [];
@@ -1111,6 +1199,17 @@ router.post("/ledger/deleted/:deletedId/restore", (req, res) => {
       conflict_ledger_id: conflict.id,
     });
   }
+  // 单据 REF 已被别的单用掉（删了之后同一张单据又入账了一次）：恢复就是同一张单据记两次。
+  for (const row of restoreRows) {
+    const refConflict = restoreSlipRefConflict(db, row);
+    if (refConflict) {
+      return res.status(409).json({
+        error: `${conflictMessage(row.slip_ref, refConflict)}，不能恢复`,
+        code: "SLIP_REF_DUPLICATE",
+        conflict_ledger_id: refConflict.id,
+      });
+    }
+  }
 
   let restoredId = 0;
   let restoredPlatformOrder = false;
@@ -1144,8 +1243,12 @@ router.post("/ledger/deleted/:deletedId/restore", (req, res) => {
             deleted.created_at || "", deleted.updated_at || "",
           ];
       const result = db.prepare(`INSERT INTO bank_ledger ${columns} VALUES (${values})`).run(...params);
+      const newId = exists ? result.lastInsertRowid : deleted.original_id;
+      if (deleted.slip_ref) {
+        db.prepare("UPDATE bank_ledger SET slip_ref = ? WHERE id = ?").run(deleted.slip_ref, newId);
+      }
       db.prepare("DELETE FROM bank_ledger_deleted WHERE id = ? AND company_id = ?").run(deleted.id, cid);
-      return exists ? result.lastInsertRowid : deleted.original_id;
+      return newId;
     };
     const auditRestored = (deleted, id, metadata) => {
       const restored = db.prepare("SELECT * FROM bank_ledger WHERE id = ?").get(id);

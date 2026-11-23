@@ -63,12 +63,24 @@ function addPending(txId, { type = "DEPOSIT", amount = 100, platform = "PENDING"
 const pendingRow = (txId) => db().prepare("SELECT * FROM bank_tx_pending WHERE company_id = 'alpha' AND tx_id = ?").get(txId);
 const ledgerCount = (txId) => db().prepare("SELECT COUNT(*) AS n FROM bank_ledger WHERE company_id = 'alpha' AND tx_id = ?").get(txId).n;
 
-const approve = (txId, body) =>
-  realFetch(`${base}/api/banks/pending-tx/${txId}/approve`, {
+// 充值进银行必须有单据和 REF（slip-ref.test.js 守着）。这个文件测的是盘方回写，审批前给充值单
+// 补一张单据、一个按单号生成的 REF，没有的才补。
+function withSlip(txId) {
+  db().prepare(
+    `UPDATE bank_tx_pending
+     SET attachment_url = CASE WHEN attachment_url = '' THEN 'https://cdn.example.com/slip.jpg' ELSE attachment_url END,
+         slip_ref = CASE WHEN slip_ref = '' THEN ? ELSE slip_ref END
+     WHERE company_id = 'alpha' AND tx_id = ? AND tx_type = 'DEPOSIT'`
+  ).run(`REF${String(txId).toUpperCase().replace(/[^A-Z0-9]/g, "")}`, txId);
+}
+const approve = (txId, body) => {
+  withSlip(txId);
+  return realFetch(`${base}/api/banks/pending-tx/${txId}/approve`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(body),
   }).then(async (r) => ({ status: r.status, body: await r.json() }));
+};
 
 test.before(async () => {
   const d = db();
@@ -325,4 +337,117 @@ test("不再是待审的单按单号补查：盘方取消 → 自动跳过；60 
   assert.equal(out.checked, 1);
   out = await reconcileVanishedPending(db(), "alpha", [], t0 + 30 * 1000);
   assert.equal(out.checked, 0, "60 秒内不重复查同一张");
+});
+
+// ---- 驳回（PAPUA 接单区只有审批 / 驳回，2026-11-23）----
+// 放在文件最后：留在待处理里的单会被上面的补查测试数进去。
+const reject = (txId, body = { reason: "没收到钱" }) =>
+  realFetch(`${base}/api/banks/pending-tx/${txId}/reject`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  }).then(async (r) => ({ status: r.status, body: await r.json() }));
+
+test("驳回平台待审单：先在盘方驳回（原因写进备注），盘方确认后本地记 rejected，不入账", async () => {
+  addPending("RJ-OK");
+  platformHandler = () => ok({});
+  const r = await reject("RJ-OK", { reason: "客户转错账" });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(r.body.platform_synced, true);
+  assert.equal(platformCalls.length, 1);
+  assert.equal(platformCalls[0].module, "/transactions/update");
+  assert.equal(platformCalls[0].id, "RJ-OK");
+  assert.equal(platformCalls[0].status, "REJECTED");
+  assert.match(platformCalls[0].remarks, /客户转错账/);
+  assert.ok(platformCalls[0].remarks.length <= 100);
+  assert.equal(pendingRow("RJ-OK").state, "rejected");
+  assert.equal(pendingRow("RJ-OK").platform_status, "REJECTED");
+  assert.equal(ledgerCount("RJ-OK"), 0);
+  const audit = db().prepare("SELECT action, reason FROM audit_events WHERE action = 'pending.rejected' ORDER BY id DESC").get();
+  assert.equal(audit.reason, "客户转错账");
+});
+
+test("驳回要写原因；没原因 400，一个盘方请求都不发", async () => {
+  addPending("RJ-NOREASON");
+  const r = await reject("RJ-NOREASON", { reason: "  " });
+  assert.equal(r.status, 400);
+  assert.equal(platformCalls.length, 0);
+  assert.equal(pendingRow("RJ-NOREASON").state, "pending");
+  db().prepare("UPDATE bank_tx_pending SET state = 'expired' WHERE tx_id = 'RJ-NOREASON'").run();
+});
+
+test("驳回时盘方已完成：409，本地不动（该审批入账）", async () => {
+  addPending("RJ-DONE");
+  platformHandler = (call) =>
+    call.module === "/transactions/update" ? fail("Transaction already processed") : statusReply("RJ-DONE", "COMPLETED");
+  const r = await reject("RJ-DONE");
+  assert.equal(r.status, 409);
+  assert.match(r.body.error, /已经完成/);
+  assert.equal(pendingRow("RJ-DONE").state, "pending");
+  db().prepare("UPDATE bank_tx_pending SET state = 'expired' WHERE tx_id = 'RJ-DONE'").run();
+});
+
+test("驳回时盘方回错、查到已驳回 / 已取消：照样记本地 rejected", async () => {
+  addPending("RJ-GONE");
+  platformHandler = (call) =>
+    call.module === "/transactions/update" ? fail("Transaction already processed") : statusReply("RJ-GONE", "CANCELLED");
+  const r = await reject("RJ-GONE");
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(pendingRow("RJ-GONE").state, "rejected");
+  assert.equal(pendingRow("RJ-GONE").platform_status, "CANCELLED");
+});
+
+test("驳回结果不明且盘方仍待审：502，本地不动，可以重试", async () => {
+  addPending("RJ-TIMEOUT");
+  platformHandler = (call) => {
+    if (call.module === "/transactions/update") throw new Error("socket hang up");
+    return statusReply("RJ-TIMEOUT", "PROCESSING");
+  };
+  const r = await reject("RJ-TIMEOUT");
+  assert.equal(r.status, 502);
+  assert.match(r.body.error, /本地没有改动/);
+  assert.equal(pendingRow("RJ-TIMEOUT").state, "pending");
+  db().prepare("UPDATE bank_tx_pending SET state = 'expired' WHERE tx_id = 'RJ-TIMEOUT'").run();
+});
+
+test("直连关着时驳回只记本地；之后盘方审成完成，同步把它放回待处理", async () => {
+  setWriteback(false);
+  addPending("RJ-LOCAL");
+  const r = await reject("RJ-LOCAL");
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(r.body.platform_synced, false);
+  assert.equal(platformCalls.length, 0);
+  assert.equal(pendingRow("RJ-LOCAL").state, "rejected");
+  assert.equal(pendingRow("RJ-LOCAL").platform_status, "PENDING");
+  enqueuePendingTx(db(), "alpha", [{ id: "RJ-LOCAL", type: "DEPOSIT", amount: 100, status: "COMPLETED" }]);
+  assert.equal(pendingRow("RJ-LOCAL").state, "pending", "盘方上了分，本地不能漏记");
+  db().prepare("UPDATE bank_tx_pending SET state = 'expired' WHERE tx_id = 'RJ-LOCAL'").run();
+});
+
+test("付过一部分的提现不能驳回（只能按已付结单）", async () => {
+  addPending("RJ-PAID", { type: "WITHDRAW", amount: 100, platform: "COMPLETED" });
+  const first = await approve("RJ-PAID", { mode: "help_split", self_rows: [{ bank_account_id: bankId, amount: 40 }] });
+  assert.equal(first.status, 200, JSON.stringify(first.body));
+  const r = await reject("RJ-PAID");
+  assert.equal(r.status, 400);
+  assert.match(r.body.error, /按已付结单/);
+  assert.equal(pendingRow("RJ-PAID").state, "pending");
+});
+
+test("盘方 PROCESSING（后台有人点开）等同待审：审批照样先回写盘方", async () => {
+  addPending("PR-1", { platform: "PROCESSING" });
+  platformHandler = () => ok({});
+  const r = await approve("PR-1", { mode: "bank", bank_account_id: bankId });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(platformCalls.length, 1);
+  assert.equal(platformCalls[0].status, "COMPLETED");
+  assert.equal(pendingRow("PR-1").state, "approved");
+});
+
+test("PROCESSING 的单继续补查：之后盘方驳回 → 自动关掉", async () => {
+  addPending("PR-2", { platform: "PROCESSING" });
+  platformHandler = (call) => statusReply(call.transactionId, call.transactionId === "PR-2" ? "REJECTED" : "PENDING");
+  const out = await reconcileVanishedPending(db(), "alpha", [], Date.now() + 10 * 60 * 1000);
+  assert.ok(out.changed.some((c) => c.tx_id === "PR-2" && c.status === "REJECTED"), JSON.stringify(out));
+  assert.notEqual(pendingRow("PR-2").state, "pending");
 });

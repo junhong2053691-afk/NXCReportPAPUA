@@ -20,6 +20,9 @@ const { todayKey, shiftDateKey } = require("./dates");
 const { PENDING_FIELDS, appendAuditEvent, pendingRefs, pickFields, runAtomic, systemActor } = require("./auditLog");
 
 const PLATFORM_CLOSED = new Set(["REJECTED", "CANCELLED"]);
+// 盘方上还没结果的单。PROCESSING 文档没写，实测是盘方后台有人点开这张单时的状态（2026-11-23：
+// 待审 → PROCESSING → 驳回）。它和 PENDING 一样：审批 / 驳回都要先回写盘方，补查时也要继续查。
+const PLATFORM_OPEN = new Set(["PENDING", "PROCESSING"]);
 const CLOSED_LABEL = { REJECTED: "驳回", CANCELLED: "取消" };
 const TX_MODULE = "/transactions/getAllTransactions";
 const UPDATE_MODULE = "/transactions/update";
@@ -49,14 +52,14 @@ function isWritebackEnabled(db, companyId) {
 
 /** 这张单审批时要不要先回写盘方：开关开着，且盘方那边它还是待审。 */
 function needsPlatformWriteback(db, companyId, pending) {
-  return normalizePlatformStatus(pending?.platform_status) === "PENDING" && isWritebackEnabled(db, companyId);
+  return PLATFORM_OPEN.has(normalizePlatformStatus(pending?.platform_status)) && isWritebackEnabled(db, companyId);
 }
 
 /** 盘方上已经驳回 / 取消的单：任何时候都不许按「到账 / 已付」审批。 */
 function platformClosedProblem(pending) {
   const st = normalizePlatformStatus(pending?.platform_status);
   if (!PLATFORM_CLOSED.has(st)) return "";
-  return `平台上这张单已被${CLOSED_LABEL[st]}，不能审批；不处理请跳过`;
+  return `平台上这张单已被${CLOSED_LABEL[st]}，不能审批；请点「驳回」关掉它`;
 }
 
 /**
@@ -71,13 +74,13 @@ function platformApprovalProblem(db, companyId, pending, opts = {}) {
     const closed = platformClosedProblem(pending);
     if (closed) return closed;
   }
-  if (normalizePlatformStatus(pending?.platform_status) === "PENDING" && !isWritebackEnabled(db, companyId)) {
+  if (PLATFORM_OPEN.has(normalizePlatformStatus(pending?.platform_status)) && !isWritebackEnabled(db, companyId)) {
     return "这张单在平台上还是待审，而这家公司的「平台待审单直连」已关闭：请先在盘方后台审批，等它变成已完成再在这里审批";
   }
   return "";
 }
 
-/** 这张单是不是正在回写盘方（跳过 / 删除要等它结束，否则盘方上了分、本地却被跳过）。 */
+/** 这张单是不是正在回写盘方（审批 / 驳回 / 删除要等它结束，否则盘方上了分、本地却被关掉）。 */
 function isPlatformWritebackInflight(companyId, txId) {
   return inflight.has(`${companyId}:${txId}`);
 }
@@ -205,10 +208,50 @@ async function completeOnPlatform(db, companyId, pending, actorName) {
       throw httpError(`平台上这张单已被${CLOSED_LABEL[q.status]}，不能审批。本地没有入账`, 409);
     }
     const why = r.kind === "unknown" ? `平台没有回应（${r.message}）` : `平台拒绝：${r.message}`;
-    if (q.ok && q.status === "PENDING") {
-      throw httpError(`${why}。平台上这张单仍是待审，本地没有入账，可以重试`, 502);
+    if (q.ok && PLATFORM_OPEN.has(q.status)) {
+      throw httpError(`${why}。平台上这张单还没处理，本地没有入账，可以重试`, 502);
     }
     throw httpError(`${why}，也查不到这张单在平台上的最新状态。本地没有入账；稍后重试即可，盘方不会重复处理同一张单`, 502);
+  } finally {
+    inflight.delete(key);
+  }
+}
+
+/**
+ * 把一张平台待审单在盘方驳回（接单区「驳回」，2026-11-23 用户要求：PAPUA 只有审批 / 驳回两个动作，
+ * 按哪个盘方就跟着哪个）。成功（或核实已驳回 / 已取消）返回 { status, via }；否则抛带 status 的错误，
+ * 本地什么都不写。**这里不写库**：本地状态由调用方的 rejectPendingTx 一次写成 rejected，
+ * 交给 applyPlatformStatus 会先被自动跳过成 skipped。
+ */
+async function rejectOnPlatform(companyId, pending, actorName, reason) {
+  const key = `${companyId}:${pending.tx_id}`;
+  if (inflight.has(key)) throw httpError("这张单正在提交到平台，请稍候再看", 409);
+  inflight.add(key);
+  try {
+    const remarks = `NXC Report${actorName ? " " + actorName : ""}: ${String(reason || "").trim()}`.slice(0, 100);
+    const r = await apiCallOnce(
+      UPDATE_MODULE,
+      { id: pending.tx_id, status: "REJECTED", remarks },
+      companyId,
+      { timeoutMs: 20000 }
+    );
+    if (r.ok) return { status: "REJECTED", via: "update" };
+    if (r.kind === "denied") {
+      throw httpError(
+        `平台拒绝了驳回请求（${r.message}）。本地没有改动。请检查凭证、IP 白名单，以及 API Key 有没有勾 /transactions/update`,
+        502
+      );
+    }
+    const q = await fetchPlatformTxStatus(companyId, pending.tx_id, pending.tx_time);
+    if (q.ok && PLATFORM_CLOSED.has(q.status)) return { status: q.status, via: "verified" };
+    if (q.ok && q.status === "COMPLETED") {
+      throw httpError("平台上这张单已经完成（会员已上分 / 已出款），不能驳回；请审批入账", 409);
+    }
+    const why = r.kind === "unknown" ? `平台没有回应（${r.message}）` : `平台拒绝：${r.message}`;
+    if (q.ok && PLATFORM_OPEN.has(q.status)) {
+      throw httpError(`${why}。平台上这张单还没处理，本地没有改动，可以重试`, 502);
+    }
+    throw httpError(`${why}，也查不到这张单在平台上的最新状态。本地没有改动；稍后重试即可`, 502);
   } finally {
     inflight.delete(key);
   }
@@ -225,7 +268,7 @@ async function reconcileVanishedPending(db, companyId, seenPendingIds, nowMs = D
   const rows = db
     .prepare(
       `SELECT * FROM bank_tx_pending
-       WHERE company_id = ? AND platform_status = 'PENDING' AND state IN ('pending', 'skipped')
+       WHERE company_id = ? AND platform_status IN ('PENDING', 'PROCESSING') AND state IN ('pending', 'skipped', 'rejected')
        ORDER BY id ASC`
     )
     .all(companyId)
@@ -244,7 +287,7 @@ async function reconcileVanishedPending(db, companyId, seenPendingIds, nowMs = D
       if (q.kind === "denied") break; // 凭证 / 白名单坏了，这一轮别再打
       continue;
     }
-    if (!q.status || q.status === "PENDING") continue;
+    if (!q.status || q.status === normalizePlatformStatus(row.platform_status)) continue;
     applyPlatformStatus(db, companyId, row.tx_id, q.status);
     changed.push({ tx_id: row.tx_id, status: q.status });
   }
@@ -258,6 +301,8 @@ function resetPlatformPendingState() {
 
 module.exports = {
   PLATFORM_CLOSED,
+  PLATFORM_OPEN,
+  rejectOnPlatform,
   normalizePlatformStatus,
   isWritebackEnabled,
   needsPlatformWriteback,

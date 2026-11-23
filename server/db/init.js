@@ -363,6 +363,19 @@ function migrate(database) {
   } catch (e) {
     console.warn("[db] bank_ledger transfer_group_id:", e.message);
   }
+  // 单据 REF（lib/slipRef.js，CONTEXT.md「单据 REF」）：充值审批进银行时写入，规范化后查重。
+  // 老流水留空、不回填。回收站同列，恢复时照原样带回去。
+  try {
+    ensureColumn(database, "bank_ledger", "slip_ref", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn(database, "bank_ledger_deleted", "slip_ref", "TEXT NOT NULL DEFAULT ''");
+    ensureIndex(
+      database,
+      "idx_ledger_slip_ref",
+      "CREATE INDEX idx_ledger_slip_ref ON bank_ledger(company_id, slip_ref)"
+    );
+  } catch (e) {
+    console.warn("[db] bank_ledger slip_ref:", e.message);
+  }
   try {
     // Migrate helper rows created by the old withdraw-split flow. The marker
     // keeps ordinary CASH IN rows and manual transfer mirrors unchanged.
@@ -453,6 +466,45 @@ function migrate(database) {
     // 平台单在盘方那边的状态（PENDING / COMPLETED / REJECTED / CANCELLED）。空串 = 老数据：
     // 那时只拉 COMPLETED，等同已完成。见 lib/platformPending.js。
     ensureColumn(database, "bank_tx_pending", "platform_status", "TEXT NOT NULL DEFAULT ''");
+    // 客户上传的付款单据（盘方 details.slip 等，sync.js 的 attachmentUrlFromTransaction）。
+    // 接单区缩略图经 GET /api/banks/pending-tx/:txId/receipt 由服务端代取，浏览器不直连盘方 CDN。
+    ensureColumn(database, "bank_tx_pending", "attachment_url", "TEXT NOT NULL DEFAULT ''");
+    // 单据 REF 草稿（接单区员工填 / 以后 OCR 填），审批时写进 bank_ledger.slip_ref。
+    // slip_ref_source：manual / ocr，OCR 不覆盖员工手填的。
+    ensureColumn(database, "bank_tx_pending", "slip_ref", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn(database, "bank_tx_pending", "slip_ref_source", "TEXT NOT NULL DEFAULT ''");
+    // 单据 OCR（services/slipOcr.js）：识别结果与重试状态。ocr_attachment_url = 识别的是哪张图
+    // （客户换图就重新识别）；ocr_ref_conf = REF 那几个字的最低置信度，-1 = 没认出。
+    for (const [col, def] of [
+      ["ocr_status", "TEXT NOT NULL DEFAULT ''"],
+      ["ocr_attachment_url", "TEXT NOT NULL DEFAULT ''"],
+      ["ocr_attempts", "INTEGER NOT NULL DEFAULT 0"],
+      ["ocr_error", "TEXT NOT NULL DEFAULT ''"],
+      ["ocr_ref", "TEXT NOT NULL DEFAULT ''"],
+      ["ocr_amount", "TEXT NOT NULL DEFAULT ''"],
+      ["ocr_account", "TEXT NOT NULL DEFAULT ''"],
+      ["ocr_ref_conf", "INTEGER NOT NULL DEFAULT -1"],
+      ["ocr_at", "TEXT NOT NULL DEFAULT ''"],
+    ]) {
+      ensureColumn(database, "bank_tx_pending", col, def);
+    }
+    // 加列之前进队的单：transactions 里有同一张（已完成的）就借它的地址；待审单下一轮同步时补上。
+    // 单独 try：补不上只是缺几张缩略图，不能连累同一个 try 里后面的迁移。
+    try {
+    database.exec(`
+      UPDATE bank_tx_pending SET attachment_url = (
+        SELECT TRIM(t.attachment_url) FROM transactions t
+        WHERE t.company_id = bank_tx_pending.company_id AND t.id = bank_tx_pending.tx_id
+      )
+      WHERE attachment_url = '' AND EXISTS (
+        SELECT 1 FROM transactions t
+        WHERE t.company_id = bank_tx_pending.company_id AND t.id = bank_tx_pending.tx_id
+          AND TRIM(COALESCE(t.attachment_url, '')) <> ''
+      )
+    `);
+    } catch (e) {
+      console.warn("[db] bank_tx_pending attachment backfill:", e.message);
+    }
     const migratedHelpRows = database.prepare(`
       UPDATE bank_ledger
       SET trf_amount = amount_in,

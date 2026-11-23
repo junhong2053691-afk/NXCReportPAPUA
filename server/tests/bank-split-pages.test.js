@@ -60,7 +60,8 @@ test("接单区：员工动过的行后台刷新绝不重画，别人处理掉�
 test("接单区常驻页面：后台刷新不能顺手 ack 平台待审批报警", () => {
   const load = ledger.slice(ledger.indexOf("function loadPendingPanels("), ledger.indexOf("function addPendingSplitRow("));
   const switches = load.match(/switchPendingTab\([^)]*\)/g) || [];
-  assert.ok(switches.length >= 2);
+  // 2026-11-23 去掉「已跳过」页签后只剩一处（永远切回平台订单）。
+  assert.ok(switches.length >= 1);
   for (const call of switches) assert.match(call, /\{ silent: true \}/, `${call} 要带 silent`);
   assert.match(ledger, /!opts\?\.silent && tab === "tx"[\s\S]{0,80}acknowledgePlatformPendingSound/);
 });
@@ -114,7 +115,8 @@ function pageSlice(route, nextRoute) {
   return index.slice(index.indexOf(`"${route}": pageLayout(`), index.indexOf(`"${nextRoute}": pageLayout(`));
 }
 
-test("交易页顺序：工具栏 → 顶部（渠道列表 | 今日报表）→ 对平告警 → 接单区；没有流水表、没有 KPI 卡片", () => {
+// 2026-11-23 接单区挪到工具栏下面、渠道列表与今日报表之前（用户：「接单区太小」，来单要一进页面就看到）。
+test("交易页顺序：工具栏 → 接单区 → 顶部（渠道列表 | 今日报表）→ 对平告警；没有流水表、没有 KPI 卡片", () => {
   const page = pageSlice("/bank-ledger.html", "/bank-transactions.html");
   assert.match(page, /<h1>交易<\/h1>/);
   assert.match(page, /class="sheet-app bkv2" data-view="workspace"/);
@@ -123,7 +125,7 @@ test("交易页顺序：工具栏 → 顶部（渠道列表 | 今日报表）→
   assert.doesNotMatch(page, /bk-kpis|id="sum-(balance|in|out|help)"/);
   assert.match(ledger, /<div class="bk-banklist-total"[^`]*<span>TOTAL BALANCE<\/span><strong translate="no">\$\{fmt\(totalBalance\(\)\)\}<\/strong><\/div>/);
   assert.match(ledger, /function totalBalance\(\) \{\s*return BC\.totalBalance\(bankRows, dailyReport\);/);
-  const order = ['class="bk-toolbar"', 'class="bk-top"', 'id="bk-banklist"', 'id="sheet-upper-wrap"', 'id="reconcile-alert"', 'id="bk-intake"']
+  const order = ['class="bk-toolbar"', 'id="bk-intake"', 'class="bk-top"', 'id="bk-banklist"', 'id="sheet-upper-wrap"', 'id="reconcile-alert"']
     .map((k) => page.indexOf(k));
   order.forEach((pos, i) => assert.ok(pos > 0 && (i === 0 || pos > order[i - 1]), `第 ${i + 1} 块位置不对`));
   assert.doesNotMatch(page, /id="sheet-grid"|id="sheet-bank-filter"|id="deleted-ledger-modal"/, "流水表、渠道筛选、最近删除都在交易记录页");
@@ -138,7 +140,8 @@ test("交易记录页：独立的流水表 + 筛选 + 最近删除，OPERATOR �
   for (const id of ["sheet-grid", "sheet-bank-filter", "sheet-status-filter", "sheet-search", "sheet-deleted-btn", "deleted-ledger-modal", "reason-modal", "cstatus-drawer"]) {
     assert.match(page, new RegExp(`id="${id}"`), `缺 #${id}`);
   }
-  assert.match(page, /<th class="col-remark">REMARK<\/th><th class="col-operator">OPERATOR<\/th><th class="col-act"><\/th>/);
+  // REF 列（单据 REF，2026-11-23）排在 REMARK 后面：GRID_FIELDS 末尾，手机卡片的 nth-child 不用整体错位。
+  assert.match(page, /<th class="col-remark">REMARK<\/th><th class="col-ref">REF<\/th><th class="col-operator">OPERATOR<\/th><th class="col-act"><\/th>/);
   assert.doesNotMatch(page, /id="bk-intake"|id="bk-banklist"/);
   assert.equal((index.match(/^    BANK_LEDGER_SCRIPTS$/gm) || []).length, 2, "两页共用同一份脚本列表，版本号一起换");
   // 交易记录页不跑接单区轮询（app.js 在每页都管角标与报警声）
@@ -147,7 +150,7 @@ test("交易记录页：独立的流水表 + 筛选 + 最近删除，OPERATOR �
   const opCell = ledger.slice(ledger.indexOf("function operatorCellHtml("), ledger.indexOf("function buildGridRow("));
   assert.ok(opCell.length > 0);
   assert.doesNotMatch(opCell, /data-f=/);
-  assert.match(ledger, /colspan="15" class="sheet-empty"/);
+  assert.match(ledger, /colspan="16" class="sheet-empty"/);
 });
 
 test("手机底栏「流水」直达交易记录页并高亮", () => {

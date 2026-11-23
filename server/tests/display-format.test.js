@@ -41,7 +41,8 @@ test("金额：千分位、两位小数、不出现 -0.00", () => {
 
 test("页面接入：四处 UTC 时间走 sqlUtcToSydney，fmt 走 moneyText，OUT 列带千分位", () => {
   const src = ["bank-ledger.js", "bank-channels.js", "bank-common.js"].map((f) => fs.readFileSync(path.join(__dirname, "../../public/js", f), "utf8")).join("\n");
-  for (const field of ["deleted_at", "decided_at"]) {
+  // decided_at 只在「已跳过」页签显示过，2026-11-23 那一页随跳过一起去掉了。
+  for (const field of ["deleted_at"]) {
     assert.match(src, new RegExp(`sqlUtcToSydney\\(r\\.${field}\\)`), field);
   }
   assert.match(src, /sqlUtcToSydney\(e\.created_at\)/, "渠道操作历史");

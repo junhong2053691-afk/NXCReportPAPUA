@@ -7,7 +7,8 @@ const CONTENT_SECURITY_POLICY = [
   "default-src 'self'",
   "script-src 'self'",
   "style-src 'self' 'unsafe-inline'",
-  "img-src 'self' data:",
+  // blob:：接单区的客户单据由服务端代取（/api/banks/pending-tx/:txId/receipt），前端 fetch 回来做成 blob: 显示。
+  "img-src 'self' data: blob:",
   "font-src 'self'",
   "connect-src 'self'",
   "media-src 'self'",

@@ -1,0 +1,199 @@
+// 单据 REF（CONTEXT.md「单据 REF」，2026-11-23 PAPUA 用户定）。
+// 充值审批进银行必须有单据、必须有 REF；REF 规范化后查重；REDEP 不要单据；提现这一期不管。
+const test = require("node:test");
+const assert = require("node:assert/strict");
+
+const { ensureAuditSchema } = require("../lib/auditLog");
+const { approvePendingTx, listPendingTx } = require("../lib/bankApply");
+const {
+  normalizeSlipRef,
+  slipRefProblem,
+  savePendingSlipRef,
+  resolveLedgerSlipRef,
+  restoreSlipRefConflict,
+} = require("../lib/slipRef");
+const { bankDatabase, addCompany, addAccount } = require("./bank-fixture");
+
+const actor = { type: "user", userId: 1, username: "ops", name: "Ops", role: "operator" };
+const SLIP = "https://cdn.example.com/slip/1.jpg";
+
+function setup() {
+  const db = bankDatabase();
+  ensureAuditSchema(db);
+  db.exec(`
+    ALTER TABLE bank_ledger ADD COLUMN slip_ref TEXT NOT NULL DEFAULT '';
+    ALTER TABLE bank_ledger_deleted ADD COLUMN slip_ref TEXT NOT NULL DEFAULT '';
+    CREATE TABLE bank_tx_pending (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, company_id TEXT, tx_id TEXT, tx_type TEXT,
+      amount REAL, username TEXT, name TEXT, tx_time TEXT, state TEXT,
+      bank_account_id INTEGER DEFAULT 0, approve_mode TEXT DEFAULT '', c_status TEXT DEFAULT '',
+      approved_entry_time TEXT DEFAULT '', approved_at TEXT, approved_by TEXT DEFAULT '',
+      decided_at TEXT, decided_by TEXT DEFAULT '', created_at TEXT DEFAULT (datetime('now')),
+      platform_status TEXT NOT NULL DEFAULT '', attachment_url TEXT NOT NULL DEFAULT '',
+      slip_ref TEXT NOT NULL DEFAULT '', slip_ref_source TEXT NOT NULL DEFAULT '',
+      UNIQUE(company_id, tx_id)
+    );
+    CREATE TABLE bank_balance_log (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, bank_account_id INTEGER, tx_id TEXT UNIQUE,
+      amount REAL DEFAULT 0, applied_at TEXT DEFAULT (datetime('now'))
+    );
+  `);
+  addCompany(db, { id: "alpha", name: "Alpha" });
+  addCompany(db, { id: "beta", name: "Beta" });
+  const bank = addAccount(db, { bank_branch: "BSP968" });
+  const betaBank = addAccount(db, { company_id: "beta", bank_branch: "BSP100" });
+  return { db, bank, betaBank };
+}
+
+function pending(db, txId, { type = "DEPOSIT", slip = SLIP, ref = "", company = "alpha", amount = 300 } = {}) {
+  db.prepare(
+    `INSERT INTO bank_tx_pending (company_id, tx_id, tx_type, amount, username, name, tx_time, state, attachment_url, slip_ref)
+     VALUES (?, ?, ?, ?, 'cust', 'Customer', '2026-11-23 10:00:00', 'pending', ?, ?)`
+  ).run(company, txId, type, amount, slip, ref);
+}
+
+const approve = (db, txId, body, company = "alpha") =>
+  approvePendingTx(db, company, txId, { mode: "bank", entry_time: "2026-11-23 10:00:00", ...body }, actor);
+const errorOf = (fn) => {
+  try { fn(); } catch (e) { return e; }
+  return null;
+};
+const pendingRow = (db, txId) => db.prepare("SELECT * FROM bank_tx_pending WHERE tx_id = ?").get(txId);
+
+test("规范化：转大写、去空格 / 连字符 / 斜杠；格式 = 4～40 位字母数字", () => {
+  assert.equal(normalizeSlipRef(" ft-2611/23 abc "), "FT261123ABC");
+  assert.equal(normalizeSlipRef("2632702061927004"), "2632702061927004");
+  assert.equal(normalizeSlipRef(null), "");
+  assert.equal(slipRefProblem("2632702061927004"), "");
+  assert.match(slipRefProblem("12"), /4/);
+  assert.match(slipRefProblem("ABC#1234"), /字母/);
+  assert.match(slipRefProblem("1".repeat(41)), /40/);
+});
+
+test("充值进银行：没单据图 → 409 SLIP_REQUIRED，一条流水都不写", () => {
+  const { db, bank } = setup();
+  pending(db, "D1", { slip: "" });
+  const e = errorOf(() => approve(db, "D1", { bank_account_id: bank, slip_ref: "2632702061927004" }));
+  assert.equal(e?.status, 409);
+  assert.equal(e?.code, "SLIP_REQUIRED");
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM bank_ledger").get().n, 0);
+  assert.equal(pendingRow(db, "D1").state, "pending");
+});
+
+test("充值进银行：有单据但没 REF / REF 格式错 → 400", () => {
+  const { db, bank } = setup();
+  pending(db, "D1");
+  assert.equal(errorOf(() => approve(db, "D1", { bank_account_id: bank }))?.status, 400);
+  assert.equal(errorOf(() => approve(db, "D1", { bank_account_id: bank, slip_ref: "12" }))?.status, 400);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM bank_ledger").get().n, 0);
+});
+
+test("充值进银行：REF 规范化后写进流水与待审单", () => {
+  const { db, bank } = setup();
+  pending(db, "D1");
+  const { ledger } = approve(db, "D1", { bank_account_id: bank, slip_ref: " 2632-7020 6192 7004 " });
+  assert.equal(ledger.slip_ref, "2632702061927004");
+  assert.equal(pendingRow(db, "D1").slip_ref, "2632702061927004");
+  assert.equal(pendingRow(db, "D1").state, "approved");
+});
+
+test("请求没带 REF 时用接单区存下的那个", () => {
+  const { db, bank } = setup();
+  pending(db, "D1", { ref: "2632702061927004" });
+  const { ledger } = approve(db, "D1", { bank_account_id: bank });
+  assert.equal(ledger.slip_ref, "2632702061927004");
+});
+
+test("查重：同公司已入账的 deposit 用过这个 REF → 409，并说出是哪一单", () => {
+  const { db, bank } = setup();
+  pending(db, "D1");
+  pending(db, "D2");
+  approve(db, "D1", { bank_account_id: bank, slip_ref: "2632702061927004" });
+  const e = errorOf(() => approve(db, "D2", { bank_account_id: bank, slip_ref: "2632-7020-6192-7004" }));
+  assert.equal(e?.status, 409);
+  assert.match(e.message, /D1/);
+  assert.equal(pendingRow(db, "D2").state, "pending");
+});
+
+test("查重只在本公司：别家用过同一个 REF 不拦", () => {
+  const { db, bank, betaBank } = setup();
+  pending(db, "B1", { company: "beta" });
+  approve(db, "B1", { bank_account_id: betaBank, slip_ref: "2632702061927004" }, "beta");
+  pending(db, "D1");
+  const { ledger } = approve(db, "D1", { bank_account_id: bank, slip_ref: "2632702061927004" });
+  assert.equal(ledger.slip_ref, "2632702061927004");
+});
+
+test("REDEP 不要单据、不要 REF", () => {
+  const { db } = setup();
+  pending(db, "D1", { slip: "" });
+  const { ledger } = approve(db, "D1", { mode: "redeposit" });
+  assert.equal(ledger.status, "redeposit");
+  assert.equal(ledger.slip_ref, "");
+});
+
+test("提现这一期不管 REF / 单据", () => {
+  const { db, bank } = setup();
+  pending(db, "W1", { type: "WITHDRAW", slip: "" });
+  const { ledger } = approve(db, "W1", { bank_account_id: bank });
+  assert.equal(ledger.status, "withdraw");
+  assert.equal(ledger.slip_ref, "");
+});
+
+test("接单区：两张待审充值单同 REF 互相提示；已入账用过的也提示", () => {
+  const { db, bank } = setup();
+  pending(db, "D0");
+  approve(db, "D0", { bank_account_id: bank, slip_ref: "1111222233334444" });
+  pending(db, "D1", { ref: "2632702061927004" });
+  pending(db, "D2", { ref: "2632702061927004" });
+  pending(db, "D3", { ref: "1111222233334444" });
+  pending(db, "D4", { ref: "" });
+  const rows = Object.fromEntries(listPendingTx(db, "alpha").map((r) => [r.tx_id, r]));
+  assert.equal(rows.D1.slip_ref_dup_tx, "D2");
+  assert.equal(rows.D2.slip_ref_dup_tx, "D1");
+  assert.equal(rows.D3.slip_ref_used_tx, "D0");
+  assert.equal(rows.D4.slip_ref_dup_tx, "");
+  assert.equal(rows.D4.slip_ref_used_tx, "");
+});
+
+test("接单区存 REF：规范化、可清空、格式错 400、只认待处理的充值单", () => {
+  const { db } = setup();
+  pending(db, "D1");
+  pending(db, "W1", { type: "WITHDRAW" });
+  assert.equal(savePendingSlipRef(db, "alpha", "D1", "ft-1234 5678").slip_ref, "FT12345678");
+  assert.equal(pendingRow(db, "D1").slip_ref_source, "manual");
+  assert.equal(savePendingSlipRef(db, "alpha", "D1", "").slip_ref, "");
+  assert.equal(errorOf(() => savePendingSlipRef(db, "alpha", "D1", "1#2"))?.status, 400);
+  assert.equal(errorOf(() => savePendingSlipRef(db, "alpha", "W1", "12345678"))?.status, 400);
+  assert.equal(errorOf(() => savePendingSlipRef(db, "beta", "D1", "12345678"))?.status, 404);
+});
+
+test("交易记录页改 REF：规范化、查重、deposit 有 REF 不能清空、没动返回 undefined", () => {
+  const { db, bank } = setup();
+  pending(db, "D1");
+  pending(db, "D2");
+  const a = approve(db, "D1", { bank_account_id: bank, slip_ref: "1111222233334444" }).ledger;
+  const b = approve(db, "D2", { bank_account_id: bank, slip_ref: "5555666677778888" }).ledger;
+  assert.equal(resolveLedgerSlipRef(db, "alpha", b, { status: "deposit", raw: "5555-6666-7777-8888" }), undefined);
+  assert.equal(resolveLedgerSlipRef(db, "alpha", b, { status: "deposit", raw: "9999 0000 1111 2222" }), "9999000011112222");
+  assert.equal(errorOf(() => resolveLedgerSlipRef(db, "alpha", b, { status: "deposit", raw: a.slip_ref }))?.status, 409);
+  assert.equal(errorOf(() => resolveLedgerSlipRef(db, "alpha", b, { status: "deposit", raw: "" }))?.status, 400);
+  assert.equal(errorOf(() => resolveLedgerSlipRef(db, "alpha", b, { status: "deposit", raw: "1#" }))?.status, 400);
+  // 老流水（没有 REF）改别的栏位时照样能存，REF 留空
+  const old = { ...b, id: 999, tx_id: "", slip_ref: "" };
+  assert.equal(resolveLedgerSlipRef(db, "alpha", old, { status: "deposit", raw: "" }), undefined);
+  // 非 deposit 行可以带 REF，不查重
+  const wd = { ...b, id: 998, tx_id: "W9", status: "withdraw", slip_ref: "" };
+  assert.equal(resolveLedgerSlipRef(db, "alpha", wd, { status: "withdraw", raw: a.slip_ref }), a.slip_ref);
+});
+
+test("从最近删除恢复：REF 已被别的单用掉 → 冲突", () => {
+  const { db, bank } = setup();
+  pending(db, "D1");
+  pending(db, "D2");
+  approve(db, "D2", { bank_account_id: bank, slip_ref: "1111222233334444" });
+  const deleted = { company_id: "alpha", tx_id: "D1", status: "deposit", slip_ref: "1111222233334444" };
+  assert.equal(restoreSlipRefConflict(db, deleted)?.tx_id, "D2");
+  assert.equal(restoreSlipRefConflict(db, { ...deleted, slip_ref: "" }), null);
+  assert.equal(restoreSlipRefConflict(db, { ...deleted, tx_id: "D2" }), null);
+});

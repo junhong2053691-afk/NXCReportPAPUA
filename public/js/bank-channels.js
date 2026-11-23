@@ -93,6 +93,15 @@
   function loadCStatus() {
     return api("/api/banks/c-status-options", { bg: true }).then((d) => {
       cStatusOptions = d.options || [];
+      // 公司没设 C STATUS 选项（BC.usesCStatus）就不给「别家公司」这条去向，「去向」只剩一项就整栏藏掉。
+      const inUse = BC.usesCStatus(cStatusOptions);
+      document.body.classList.toggle("no-cstatus", !inUse);
+      const companyOpt = document.querySelector('#drain-mode option[value="company"]');
+      if (companyOpt) {
+        companyOpt.hidden = !inUse;
+        companyOpt.disabled = !inUse;
+        companyOpt.closest(".form-group")?.toggleAttribute("hidden", !inUse);
+      }
       const dl = document.getElementById("cstatus-datalist");
       if (!dl) return;
       dl.setAttribute("translate", "no"); // bank_c_status_options.name is tenant data

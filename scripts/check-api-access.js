@@ -58,6 +58,7 @@
  *   优先级 4 > 2 > 3 > 0。
  */
 
+require("../server/lib/preferIpv4"); // 与服务同口径：连盘方优先 IPv4，否则自检与服务走的出口不同
 const dns = require("dns");
 const https = require("https");
 const { URL } = require("url");

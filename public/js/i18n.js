@@ -2293,6 +2293,56 @@ Object.assign(I18N.en, {
   "BANK TRF 是本公司两户互转，不填 C STATUS": "BANK TRF is a transfer between this company's own accounts; leave C STATUS empty",
 });
 
+// 接单区客户单据（2026-11-23，bank-ledger.js 的 receiptCellHtml / #receipt-viewer）
+const RECEIPT_EN = {
+  "客户单据": "Customer receipt",
+  "客户付款单据": "Customer payment receipt",
+  "查看客户付款单据": "View customer payment receipt",
+  "新标签页打开": "Open in new tab",
+  "点一下放大 / 缩小": "Click to zoom in / out",
+  "客户还没有上传单据": "The customer has not uploaded a receipt yet",
+  "无单据": "No receipt",
+  "查看单据大图": "View full receipt",
+  "单据加载失败": "Receipt failed to load",
+  "加载失败 · 重试": "Failed · retry",
+  // 接单区只剩审批 / 驳回（2026-11-23）
+  "驳回": "Reject",
+  "驳回平台单": "Reject platform order",
+  "确认驳回": "Confirm reject",
+  "驳回后盘方这张单同步驳回，这笔钱不会入账，驳回后不能撤回。原因会写进盘方的备注。": "The order is rejected on the platform as well. The money is not recorded and this cannot be undone. The reason is written to the platform remarks.",
+  "已驳回，平台已同步驳回": "Rejected; the platform has rejected it too",
+  "已驳回": "Rejected",
+  "驳回失败": "Could not reject",
+  "平台处理中": "Platform processing",
+  "盘方后台有人点开了这张单，还没有结果": "Someone opened this order in the platform back office; no result yet",
+  // 单据 REF（2026-11-23，CONTEXT.md「单据 REF」；bank-ledger.js 与 server/lib/slipRef.js）
+  "缺单据": "No receipt",
+  "充值必须有单据：没有真钱进来请选 REDEP，否则等客户补单据或驳回": "A deposit needs a receipt. If no real money came in choose REDEP; otherwise wait for the customer's receipt or reject",
+  "单据 REF": "Receipt REF",
+  "照单据上的 Ref No 填": "Type the Ref No from the receipt",
+  "REF 已入账过": "REF already recorded",
+  "同 REF 待审单": "Same REF as pending",
+  "REF 保存失败": "Could not save REF",
+  "请填写单据上的 REF": "Enter the REF from the receipt",
+  "REF 至少 4 位": "REF needs at least 4 characters",
+  "REF 最多 40 位": "REF can have at most 40 characters",
+  "REF 只能是字母和数字": "REF can only contain letters and digits",
+  "充值流水的 REF 不能清空": "A deposit's REF cannot be cleared",
+  "只有充值单要填 REF": "Only deposits take a REF",
+  "这张充值单没有客户单据，不能入账到银行。没有真钱进来请选 REDEP；否则等客户补单据或驳回": "This deposit has no customer receipt and cannot be recorded to a bank. If no real money came in choose REDEP; otherwise wait for the receipt or reject",
+  "自动识别": "Auto-read",
+  "识别不清，请对照单据核对": "Unclear read, check against the receipt",
+  "没认出 REF，请对照单据手填": "REF not recognised, type it from the receipt",
+  "自动识别失败，请手填": "Auto-read failed, type it in",
+  "与单据识别不同": "Differs from receipt read",
+  "金额不符 · 单据": "Amount mismatch · receipt",
+  "收款户不符 · 单据": "Account mismatch · receipt",
+  "搜索 TRANS ID / 用户 / 金额 / REF": "Search TRANS ID / user / amount / REF",
+  "搜索 STATUS / TRANS ID / USERNAME / NAME / REF": "Search STATUS / TRANS ID / USERNAME / NAME / REF",
+};
+Object.assign(I18N.zh, Object.fromEntries(Object.keys(RECEIPT_EN).map((k) => [k, k])));
+Object.assign(I18N.en, RECEIPT_EN);
+
 // ---------------------------------------------------------------------------
 // Translation engine.
 //

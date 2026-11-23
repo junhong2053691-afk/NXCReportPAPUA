@@ -1,3 +1,4 @@
+require("./lib/preferIpv4"); // 盘方白名单只认 IPv4，见文件头注释
 const path = require("path");
 const express = require("express");
 const session = require("express-session");
@@ -31,6 +32,16 @@ try {
   require("./services/telegramBots").startTelegram();
 } catch (e) {
   console.warn("[telegram] start failed:", e.message);
+}
+
+// 单据 OCR（services/slipOcr.js）：待处理充值单的单据图本地识别，REF 填成建议值。
+// config.json 写 "slipOcr": false 可关掉。同样 try/catch：识别起不来绝不能让 Web 服务起不来。
+if (cfg.slipOcr !== false) {
+  try {
+    require("./services/slipOcr").startSlipOcr(getDb);
+  } catch (e) {
+    console.warn("[slip-ocr] start failed:", e.message);
+  }
 }
 
 // 数据库每日快照。同样整体 try/catch：备份起不来绝不能让 Web 服务起不来。
@@ -219,7 +230,7 @@ function pageLayout(title, active, body, script) {
 
 // 交易页（/bank-ledger.html）与交易记录页（/bank-transactions.html）共用同一份 bank-ledger.js，
 // 按 .bkv2 的 data-view 分流（2026-11-10 拆页）。两页的版本号必须一起换。
-const BANK_LEDGER_SCRIPTS = ["/js/ledger-bank-pick.js?v=20261106drill3", "/js/operation-target.js?v=20261106drill1", "/js/render-gate.js?v=20261106drill1", "/js/pending-filter.js?v=20261106drill1", "/js/display-format.js?v=20261118papua1", "/js/cstatus-sheet.js?v=20261113dd4", "/js/bank-common.js?v=20261118branch1", "/js/split-allocation.js?v=20261113split2", "/js/bank-ledger.js?v=20261118branch1"];
+const BANK_LEDGER_SCRIPTS = ["/js/ledger-bank-pick.js?v=20261106drill3", "/js/operation-target.js?v=20261106drill1", "/js/render-gate.js?v=20261106drill1", "/js/pending-filter.js?v=20261123slipref3", "/js/display-format.js?v=20261118papua1", "/js/cstatus-sheet.js?v=20261113dd4", "/js/bank-common.js?v=20261123cstatus1", "/js/split-allocation.js?v=20261113split2", "/js/bank-ledger.js?v=20261123cstatus1"];
 
 const pageRoutes = {
   "/": pageLayout(
@@ -436,6 +447,17 @@ const pageRoutes = {
 </details>
 </div>
 </div>
+<section class="bk-intake" id="bk-intake" aria-labelledby="bk-intake-title">
+<div class="bk-intake-head">
+<h2 class="bk-intake-title" id="bk-intake-title">接单区</h2>
+<div class="pending-tabs" role="tablist" aria-label="待审批类型"><button type="button" class="btn btn-outline btn-xs pending-tab active" data-tab="tx" role="tab" aria-selected="true" aria-controls="pending-tx-panel">平台订单</button></div>
+<span class="bk-intake-empty" id="bk-intake-empty" hidden>✅ 暂无待审批</span>
+<div class="bk-intake-actions"><button type="button" class="bk-pending-action bk-pending-transfer" id="sheet-transfer-btn"><i data-lucide="arrow-left-right"></i>调钱</button><button type="button" class="icon-btn bk-intake-close" id="bk-intake-close" aria-label="关闭接单区"><i data-lucide="x"></i></button></div>
+</div>
+<div class="bk-intake-body" id="bk-intake-body">
+<div id="pending-tx-panel"><div class="pending-toolbar"><input type="search" id="pending-search" class="sheet-search" placeholder="搜索 TRANS ID / 用户 / 金额 / REF" aria-label="搜索平台单" autocomplete="off"><select id="pending-type" aria-label="平台单类型"><option value="">全部类型</option><option value="DEPOSIT">DEPOSIT</option><option value="WITHDRAW">WITHDRAW</option></select></div><div class="table-wrap data-surface"><table class="bank-table"><thead><tr><th>TYPE</th><th>DATE / TIME</th><th>TRANS ID</th><th>USER</th><th>AMT</th><th>MODE</th><th>BANK / C STATUS</th><th>REMARK</th><th></th><th>RECEIPT</th></tr></thead><tbody id="pending-tx-rows"></tbody></table></div><div class="pending-more"><span id="pending-more-count" translate="no"></span><button type="button" class="btn btn-outline btn-xs" id="pending-more-btn" hidden>显示更多</button></div></div>
+</div>
+</section>
 <div class="bk-top">
 <section class="bk-banklist" id="bk-banklist" aria-label="运营中渠道"></section>
 <div class="bk-report-wrap" id="sheet-upper-wrap">
@@ -455,21 +477,15 @@ const pageRoutes = {
 </div>
 </div>
 <div class="reconcile-alert" id="reconcile-alert" hidden role="status" aria-live="polite"></div>
-<section class="bk-intake" id="bk-intake" aria-labelledby="bk-intake-title">
-<div class="bk-intake-head">
-<h2 class="bk-intake-title" id="bk-intake-title">接单区</h2>
-<div class="pending-tabs" role="tablist" aria-label="待审批类型"><button type="button" class="btn btn-outline btn-xs pending-tab active" data-tab="tx" role="tab" aria-selected="true" aria-controls="pending-tx-panel">平台订单</button><button type="button" class="btn btn-outline btn-xs pending-tab" data-tab="skipped" role="tab" aria-selected="false" tabindex="-1" aria-controls="pending-skipped-panel">已跳过</button></div>
-<span class="bk-intake-empty" id="bk-intake-empty" hidden>✅ 暂无待审批</span>
-<div class="bk-intake-actions"><button type="button" class="bk-pending-action bk-pending-transfer" id="sheet-transfer-btn"><i data-lucide="arrow-left-right"></i>调钱</button><button type="button" class="icon-btn bk-intake-close" id="bk-intake-close" aria-label="关闭接单区"><i data-lucide="x"></i></button></div>
-</div>
-<div class="bk-intake-body" id="bk-intake-body">
-<div id="pending-tx-panel"><div class="pending-toolbar"><input type="search" id="pending-search" class="sheet-search" placeholder="搜索 TRANS ID / 用户 / 金额" aria-label="搜索平台单" autocomplete="off"><select id="pending-type" aria-label="平台单类型"><option value="">全部类型</option><option value="DEPOSIT">DEPOSIT</option><option value="WITHDRAW">WITHDRAW</option></select></div><div class="table-wrap data-surface"><table class="bank-table"><thead><tr><th>TYPE</th><th>DATE / TIME</th><th>TRANS ID</th><th>USER</th><th>AMT</th><th>MODE</th><th>BANK / C STATUS</th><th>REMARK</th><th></th></tr></thead><tbody id="pending-tx-rows"></tbody></table></div><div class="pending-more"><span id="pending-more-count" translate="no"></span><button type="button" class="btn btn-outline btn-xs" id="pending-more-btn" hidden>显示更多</button></div></div>
-<div id="pending-skipped-panel" hidden><div class="table-wrap data-surface"><table class="bank-table"><thead><tr><th>TYPE</th><th>TIME</th><th>TRANS ID</th><th>USER</th><th>AMT</th><th>SKIPPED AT</th><th>BY</th><th></th></tr></thead><tbody id="pending-skipped-rows"></tbody></table></div></div>
-</div>
-</section>
 <datalist id="status-datalist"></datalist>
 <datalist id="cstatus-datalist"></datalist>
 </div>
+
+<div class="modal-overlay receipt-viewer" id="receipt-viewer" role="dialog" aria-modal="true" aria-labelledby="receipt-viewer-title"><div class="receipt-viewer-box">
+<div class="receipt-viewer-head"><h2 id="receipt-viewer-title">客户单据</h2><span class="receipt-viewer-meta" translate="no"></span><a class="btn btn-outline btn-sm receipt-viewer-open" target="_blank" rel="noopener">新标签页打开</a><button type="button" class="icon-btn receipt-viewer-close" aria-label="关闭"><i data-lucide="x"></i></button></div>
+<div class="receipt-viewer-stage"><img class="receipt-viewer-img" alt="客户付款单据" title="点一下放大 / 缩小"></div>
+<div class="receipt-viewer-ref" hidden><label class="receipt-viewer-ref-label" for="receipt-viewer-ref-input">单据 REF</label><input type="text" id="receipt-viewer-ref-input" class="receipt-viewer-ref-input mono" autocomplete="off" spellcheck="false" maxlength="60" placeholder="照单据上的 Ref No 填" translate="no"><span class="receipt-viewer-ref-note pend-ref-note" role="status" aria-live="polite"></span></div>
+</div></div>
 
 <div class="modal-overlay" id="cstatus-drawer"><div class="modal cstatus-drawer">
 <h2>C STATUS <span class="sheet-panel-sub">Help In / Out</span></h2>
@@ -490,7 +506,7 @@ const pageRoutes = {
 <div class="form-group"><label>NAME</label><input id="trf-name" autocomplete="off"></div>
 <div class="form-group" id="trf-cstatus-group"><label>C STATUS (可选)</label>
 <input id="trf-cstatus" list="cstatus-datalist" data-cstatus-pick autocomplete="off" placeholder="使用已关联的 C STATUS"></div>
-<p class="modal-note">提现代付双方分别录入：客户所在公司在「待处理」里对这张提现单选「调钱」（记 WITHDRAW，放 HELP TRF），协助公司在这里录 CASH OUT；例如 EZ 帮 RX 付，RX 审批选调钱、C STATUS 填 EZ68，EZ 在这里录 CASH OUT、C STATUS 填 RX66。</p>
+<p class="modal-note" id="trf-cstatus-note">提现代付双方分别录入：客户所在公司在「待处理」里对这张提现单选「调钱」（记 WITHDRAW，放 HELP TRF），协助公司在这里录 CASH OUT；例如 EZ 帮 RX 付，RX 审批选调钱、C STATUS 填 EZ68，EZ 在这里录 CASH OUT、C STATUS 填 RX66。</p>
 <div class="form-group"><label>REMARK</label><input id="trf-remark"></div>
 <p id="trf-err" class="form-error" role="alert" aria-live="polite"></p>
 <div class="actions"><button class="btn btn-outline btn-sm" id="trf-cancel">取消</button><button class="btn btn-success btn-sm" id="trf-submit">保存</button></div>
@@ -526,7 +542,7 @@ const pageRoutes = {
 <input type="date" id="sheet-date" class="sheet-date" aria-label="日期">
 <select id="sheet-bank-filter" class="sheet-filter sheet-bank-filter" aria-label="按渠道筛选流水"><option value="all">全部渠道</option></select>
 <select id="sheet-status-filter" class="sheet-filter"><option value="">ALL</option></select>
-<input type="text" id="sheet-search" class="sheet-search" placeholder="搜索 STATUS / TRANS ID / USERNAME / NAME">
+<input type="text" id="sheet-search" class="sheet-search" placeholder="搜索 STATUS / TRANS ID / USERNAME / NAME / REF">
 </div>
 <div class="bk-actions">
 <details class="bk-more-menu">
@@ -540,9 +556,9 @@ const pageRoutes = {
 </div>
 <div class="bk-grid-head"><span class="bk-grid-title" id="bk-grid-title">流水 · 全部渠道</span><button type="button" class="cstatus-drawer-btn" id="cstatus-drawer-btn" aria-haspopup="dialog" aria-controls="cstatus-drawer">C STATUS<b class="cstatus-drawer-badge" id="cstatus-drawer-badge" translate="no" hidden></b></button><span class="sheet-grid-hint">快捷键 · <kbd translate="no">Tab</kbd> 下一格 · <kbd translate="no">Enter</kbd>×2 保存 · <kbd translate="no">Esc</kbd> 取消 · <kbd translate="no">Ctrl+;</kbd> 当前时间 · <kbd translate="no">1</kbd>–<kbd translate="no">9</kbd> 状态</span></div>
 <div class="sheet-table-wrap"><table class="sheet-table">
-<thead><tr><th class="col-no">NO</th><th class="col-time">TIME</th><th class="col-id">TRANS ID</th><th class="col-status">STATUS</th><th class="col-num">IN</th><th class="col-num">OUT</th><th class="col-num">HELP TRF</th><th class="col-bank">BANK ACC</th><th class="col-user">USERNAME</th><th class="col-name">NAME</th><th class="col-cstatus">C STATUS</th><th class="col-other">OTHER</th><th class="col-remark">REMARK</th><th class="col-operator">OPERATOR</th><th class="col-act"></th></tr></thead>
+<thead><tr><th class="col-no">NO</th><th class="col-time">TIME</th><th class="col-id">TRANS ID</th><th class="col-status">STATUS</th><th class="col-num">IN</th><th class="col-num">OUT</th><th class="col-num">HELP TRF</th><th class="col-bank">BANK ACC</th><th class="col-user">USERNAME</th><th class="col-name">NAME</th><th class="col-cstatus">C STATUS</th><th class="col-other">OTHER</th><th class="col-remark">REMARK</th><th class="col-ref">REF</th><th class="col-operator">OPERATOR</th><th class="col-act"></th></tr></thead>
 <tbody id="sheet-grid"></tbody>
-<tfoot><tr class="sheet-total-row"><td colspan="4" class="total-label">TOTAL</td><td class="col-num" id="total-in">0.00</td><td class="col-num" id="total-out">0.00</td><td class="col-num" id="total-help-trf">0.00</td><td colspan="8"></td></tr></tfoot>
+<tfoot><tr class="sheet-total-row"><td colspan="4" class="total-label">TOTAL</td><td class="col-num" id="total-in">0.00</td><td class="col-num" id="total-out">0.00</td><td class="col-num" id="total-help-trf">0.00</td><td colspan="9"></td></tr></tfoot>
 </table></div>
 <datalist id="status-datalist"></datalist>
 <datalist id="cstatus-datalist"></datalist>
@@ -636,7 +652,7 @@ const pageRoutes = {
 <p id="adjust-err" class="form-error" role="alert" aria-live="polite"></p>
 <div class="actions"><button class="btn btn-outline btn-sm" id="adjust-cancel" type="button">取消</button><button class="btn btn-success btn-sm" id="adjust-submit" type="button">确认校正</button></div>
 </div></div>`,
-    ["/js/ledger-bank-pick.js?v=20261106drill3", "/js/operation-target.js?v=20261106drill1", "/js/render-gate.js?v=20261106drill1", "/js/display-format.js?v=20261118papua1", "/js/appeal-csv.js?v=20261118branch1", "/js/cstatus-sheet.js?v=20261113dd4", "/js/bank-common.js?v=20261118branch1", "/js/bank-channels.js?v=20261118branch1"]
+    ["/js/ledger-bank-pick.js?v=20261106drill3", "/js/operation-target.js?v=20261106drill1", "/js/render-gate.js?v=20261106drill1", "/js/display-format.js?v=20261118papua1", "/js/appeal-csv.js?v=20261118branch1", "/js/cstatus-sheet.js?v=20261113dd4", "/js/bank-common.js?v=20261123cstatus1", "/js/bank-channels.js?v=20261123cstatus1"]
   ),
   "/audit-history.html": pageLayout(
     "\u64cd\u4f5c\u5386\u53f2",
@@ -670,7 +686,7 @@ const pageRoutes = {
 <div class="audit-drawer-body" id="audit-drawer-body"></div>
 </aside>
 </div>`,
-    "/js/audit-history.js?v=20261118papua1"
+    "/js/audit-history.js?v=20261123reject1"
   ),
   "/admin-users.html": pageLayout(
     "\u8d26\u53f7\u7ba1\u7406",
@@ -745,7 +761,7 @@ const globalFeedbackHtml = '<div class="app-toast-stack" id="app-toast-stack" ar
 // i18n.js holds the dictionary + translation engine. It is injected into <head> (ahead of the
 // render-blocking stylesheet) so the first paint is already in the saved language, instead of
 // painting Chinese and rewriting it after the two vendored scripts at the end of <body> load.
-const i18nHeadHtml = '<script src="/js/i18n.js?v=20261118branch1"></script>';
+const i18nHeadHtml = '<script src="/js/i18n.js?v=20261123slipref3"></script>';
 // One full translation pass at the end of <body>, where the whole document
 // exists but the two vendored scripts below have not been fetched yet. Anything
 // painted while they load is already in the right language. Must come after
@@ -757,7 +773,7 @@ for (const route of Object.keys(pageRoutes)) {
     .replace('<link rel="stylesheet" href="/css/style.css?v=20260812transferfix1">', i18nHeadHtml + '<link rel="stylesheet" href="/css/style.css?v=20260812transferfix1">')
     .replace('<div class="company-bar glass-control" id="company-bar">', '<div class="company-bar glass-control" id="company-bar">' + companyCompactEntryHtml)
     .replace('<script src="/vendor/lucide-1.65.0.min.js"></script>', globalFeedbackHtml + i18nBootHtml + '<script src="/vendor/lucide-1.65.0.min.js"></script>')
-    .replace('/css/style.css?v=20260812transferfix1', '/css/style.css?v=20261118writeback2')
+    .replace('/css/style.css?v=20260812transferfix1', '/css/style.css?v=20261123cstatus1')
     .replace('/js/customer-detail.js?v=20260731bankfix4', '/js/customer-detail.js?v=20261109mtd1')
     .replace('/css/style.css?v=20260802topbarflow1', '/css/style.css?v=20261001archive1')
     .replace('/js/app.js?v=20260802platformsound3', '/js/app.js?v=20261118branch1');
