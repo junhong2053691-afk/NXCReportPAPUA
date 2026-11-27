@@ -45,7 +45,10 @@ const {
   restoreConflictForDeleted,
   ledgerRowsToDelete,
   feeFor,
+  feeRowsFor,
+  BANK_FEE_STATUS,
   deletedRowsToRestore,
+  bankFeeRestoreBlock,
 } = require("../lib/bankApply");
 const {
   isValidStatusValue,
@@ -149,6 +152,10 @@ function adjustmentRowsGuard(db, req, cid, rows) {
 
 // adjustment 流水只能经 POST /:id/adjust 写入（admin），通用流水接口一律不收、不改。
 const ADJUSTMENT_ONLY_VIA_ADJUST = "余额校正只能在支付渠道页用「校正余额」录入";
+// 转账手续费（CONTEXT.md「提现 / 转账手续费」）：只由系统跟着转账写，跟着转账删 / 恢复 / 挪户口。
+const BANK_FEE_SYSTEM_ONLY = "手续费由系统跟着转账自动记，不能手动录入或改成手续费";
+const BANK_FEE_FOLLOWS_TRANSFER = "手续费跟着它那笔转账走，不能单独修改或删除；要改请改 / 删那笔转账";
+const isBankFeeRow = (row) => String(row?.status || "").trim().toLowerCase() === BANK_FEE_STATUS;
 
 function requestReason(req, res) {
   try {
@@ -992,6 +999,7 @@ router.post("/ledger", (req, res) => {
   const ledgerStatus = normalizeLedgerStatus(status, amounts);
   if (!isValidStatusValue(ledgerStatus)) return res.status(400).json({ error: "STATUS 格式无效" });
   if (ledgerStatus === ADJUSTMENT_STATUS) return res.status(400).json({ error: ADJUSTMENT_ONLY_VIA_ADJUST });
+  if (ledgerStatus === BANK_FEE_STATUS) return res.status(400).json({ error: BANK_FEE_SYSTEM_ONLY });
   // REF：和编辑同一套规矩（deposit 查重，其余选填）。以前这里直接丢掉 slip_ref。
   let slipRef = "";
   try {
@@ -1067,6 +1075,7 @@ router.put("/ledger/:id", (req, res) => {
   if (String(existing.status || "").trim().toLowerCase() === ADJUSTMENT_STATUS) {
     return res.status(400).json({ error: "余额校正不能修改；要改请删除后重新校正" });
   }
+  if (isBankFeeRow(existing)) return res.status(400).json({ error: BANK_FEE_FOLLOWS_TRANSFER });
   // 只在 C STATUS 被改动时校验：库里已有的自指旧行照样能改 OTHER / REMARK。
   if (req.body.c_status !== undefined
     && String(req.body.c_status || "").trim() !== String(existing.c_status || "").trim()) {
@@ -1092,6 +1101,13 @@ router.put("/ledger/:id", (req, res) => {
     return res.status(400).json({ error: "STATUS 格式无效" });
   }
   if (nextStatus === ADJUSTMENT_STATUS) return res.status(400).json({ error: ADJUSTMENT_ONLY_VIA_ADJUST });
+  if (nextStatus === BANK_FEE_STATUS) return res.status(400).json({ error: BANK_FEE_SYSTEM_ONLY });
+  // 带手续费的转账不能改成不绑户口（REDEP 或解绑）：手续费总要记在某个户口上。要改就删了重录。
+  const feeRows = feeRowsFor(db, cid, [existing.id]);
+  if (feeRows.length && (nextStatus === "redeposit"
+    || (req.body.bank_account_id !== undefined && !Number(req.body.bank_account_id)))) {
+    return res.status(400).json({ error: "这笔转账带手续费，不能改成不绑户口；要改请删除后重录" });
+  }
   if (nextStatus === "redeposit") {
     req.body.status = "redeposit";
     req.body.bank_account_id = 0;
@@ -1168,6 +1184,13 @@ router.put("/ledger/:id", (req, res) => {
     if (req.body.c_status) upsertCStatusOptions(db, cid, String(req.body.c_status).trim(), null);
     db.prepare(`UPDATE bank_ledger SET ${sets.join(", ")} WHERE id = ? AND company_id = ?`).run(...vals);
     const saved = db.prepare("SELECT * FROM bank_ledger WHERE id = ?").get(id);
+    // 手续费跟着转账走：户口、BANK ACC、入账时间同步（金额不动，一直是记账时的手续费）。
+    if (feeRows.length) {
+      db.prepare(
+        `UPDATE bank_ledger SET bank_account_id = ?, bank_acc = ?, entry_time = ?, updated_at = datetime('now')
+         WHERE company_id = ? AND fee_of_id = ?`
+      ).run(saved.bank_account_id, saved.bank_acc || "", saved.entry_time, cid, id);
+    }
     refreshBankBalance(db, existing.bank_account_id);
     if (saved.bank_account_id && saved.bank_account_id !== existing.bank_account_id) {
       refreshBankBalance(db, saved.bank_account_id);
@@ -1199,7 +1222,9 @@ router.post("/ledger/deleted/:deletedId/restore", (req, res) => {
   const db = getDb();
   const deleted = db.prepare("SELECT * FROM bank_ledger_deleted WHERE id = ? AND company_id = ?").get(deletedId, cid);
   if (!deleted) return res.status(404).json({ error: "Deleted ledger not found" });
-  // 两户互转成对恢复，只恢复一条两户余额就对不上（bankApply.deletedRowsToRestore，有测试）。
+  const feeBlock = bankFeeRestoreBlock(db, cid, deleted);
+  if (feeBlock) return res.status(400).json({ error: feeBlock });
+  // 两户互转成对恢复，只恢复一条两户余额就对不上；手续费跟着转账回来（bankApply.deletedRowsToRestore，有测试）。
   const restoreRows = deletedRowsToRestore(db, cid, deleted);
   const adjRestoreBlock = adjustmentRowsGuard(db, req, cid, restoreRows);
   if (adjRestoreBlock) return res.status(adjRestoreBlock.status).json({ error: adjRestoreBlock.error });
@@ -1240,6 +1265,8 @@ router.post("/ledger/deleted/:deletedId/restore", (req, res) => {
   let restoredId = 0;
   let restoredPlatformOrder = false;
   runAtomic(db, () => {
+    // 转账原 id → 恢复后的 id（原 id 被占了就是新 id），手续费靠它重新指向。
+    const restoredIds = new Map();
     // 把一条已删行塞回 bank_ledger（原 id 还空着就用原 id），并从最近删除里拿掉。
     const insertBack = (deleted) => {
       const exists = db.prepare("SELECT 1 FROM bank_ledger WHERE id = ?").get(deleted.original_id);
@@ -1273,7 +1300,12 @@ router.post("/ledger/deleted/:deletedId/restore", (req, res) => {
       if (deleted.slip_ref) {
         db.prepare("UPDATE bank_ledger SET slip_ref = ? WHERE id = ?").run(deleted.slip_ref, newId);
       }
+      if (Number(deleted.fee_of_id || 0)) {
+        const parentId = restoredIds.get(Number(deleted.fee_of_id)) || Number(deleted.fee_of_id);
+        db.prepare("UPDATE bank_ledger SET fee_of_id = ? WHERE id = ?").run(parentId, newId);
+      }
       db.prepare("DELETE FROM bank_ledger_deleted WHERE id = ? AND company_id = ?").run(deleted.id, cid);
+      if (deleted.original_id) restoredIds.set(Number(deleted.original_id), Number(newId));
       return newId;
     };
     const auditRestored = (deleted, id, metadata) => {
@@ -1293,13 +1325,17 @@ router.post("/ledger/deleted/:deletedId/restore", (req, res) => {
       });
     };
 
-    // 两户互转的另一条（没有平台单，不走下面的打回逻辑）。
+    // 两户互转的另一条（没有平台单，不走下面的打回逻辑）。手续费排在后面，等转账都插回再插。
+    const isFeeOf = (row) => Number(row.fee_of_id || 0) && row.id !== deleted.id;
     for (const sibling of restoreRows) {
-      if (sibling.id === deleted.id) continue;
+      if (sibling.id === deleted.id || isFeeOf(sibling)) continue;
       auditRestored(sibling, insertBack(sibling), { restored_with_archive_id: deleted.id });
     }
 
     restoredId = insertBack(deleted);
+    for (const fee of restoreRows) {
+      if (isFeeOf(fee)) auditRestored(fee, insertBack(fee), { restored_with_archive_id: deleted.id, bank_fee: true });
+    }
 
     // 拆分调钱的批次：一张单本来就可以有几批在账上，按恢复后的已付决定关单还是留在待处理
     // （CONTEXT.md「拆分调钱」），不走下面「没有别的流水才打回」的老路。
@@ -1370,6 +1406,11 @@ router.delete("/ledger/:id", (req, res) => {
   const db = getDb();
   const existing = db.prepare("SELECT * FROM bank_ledger WHERE id = ? AND company_id = ?").get(id, cid);
   if (!existing) return res.status(404).json({ error: "Not found" });
+  // 手续费不能单独删：它那笔转账还在账上就 400（删那笔转账会连它一起删）。转账已经不在的孤儿手续费可以删。
+  if (isBankFeeRow(existing) && Number(existing.fee_of_id || 0)
+    && db.prepare("SELECT 1 FROM bank_ledger WHERE id = ? AND company_id = ?").get(Number(existing.fee_of_id), cid)) {
+    return res.status(400).json({ error: BANK_FEE_FOLLOWS_TRANSFER });
+  }
   // 审批组整组删、两户互转两条一起删，规则在 bankApply.ledgerRowsToDelete（有测试）。
   const rowsToDelete = ledgerRowsToDelete(db, cid, existing);
   const adjDeleteBlock = adjustmentRowsGuard(db, req, cid, rowsToDelete);

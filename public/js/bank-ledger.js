@@ -595,16 +595,25 @@
   function isAdjustmentRow(r) {
     return String(r?.status || "").trim().toLowerCase() === "adjustment";
   }
+  // 转账手续费行（CONTEXT.md「提现 / 转账手续费」）：系统跟着转账写，跟着转账删 / 恢复 / 挪户口，
+  // 任何人都不能单独编辑或删除（服务端再拦）。和 ADJ 不同，它照常进表尾 TOTAL（钱真的出去了）。
+  function isBankFeeRow(r) {
+    return String(r?.status || "").trim().toLowerCase() === "bank fee";
+  }
   function buildGridRow(r, no, isNew) {
     const id = r?.id;
-    if (!isNew && isAdjustmentRow(r)) {
+    if (!isNew && (isAdjustmentRow(r) || isBankFeeRow(r))) {
       const v = rowValues(r, false);
+      const adj = isAdjustmentRow(r);
       const expandedAttr = MOBILE_MQ.matches ? ` aria-expanded="${openLedgerCards.has(id) ? "true" : "false"}"` : "";
-      return `<tr class="sheet-grid-row sheet-row-ro sheet-row-adjustment${openLedgerCards.has(id) ? " m-open" : ""}" data-id="${id}"${expandedAttr}>
+      const delBtn = adj
+        ? `<button type="button" class="sheet-del admin-only" data-id="${id}" title="删除余额校正" aria-label="删除余额校正">${renderIcon("trash-2", { size: 15 })}<span class="icon-fallback">删</span></button>`
+        : "";
+      return `<tr class="sheet-grid-row sheet-row-ro ${adj ? "sheet-row-adjustment" : "sheet-row-bank-fee"}${openLedgerCards.has(id) ? " m-open" : ""}" data-id="${id}"${expandedAttr}${adj ? "" : ' title="手续费跟着它那笔转账走，不能单独修改或删除"'}>
         <td class="col-no">${no}</td>
         ${GRID_FIELDS.map((f) => roCellHtml(f, v[f], f === "time" ? v.date : "")).join("")}
         ${operatorCellHtml(r)}
-        <td class="col-act"><a class="sheet-history admin-audit-link" href="/audit-history.html?ledger_id=${id}" title="查看操作历史" aria-label="查看流水操作历史">${renderIcon("history", { size: 15 })}<span class="icon-fallback">史</span></a><button type="button" class="sheet-del admin-only" data-id="${id}" title="删除余额校正" aria-label="删除余额校正">${renderIcon("trash-2", { size: 15 })}<span class="icon-fallback">删</span></button></td>
+        <td class="col-act"><a class="sheet-history admin-audit-link" href="/audit-history.html?ledger_id=${id}" title="查看操作历史" aria-label="查看流水操作历史">${renderIcon("history", { size: 15 })}<span class="icon-fallback">史</span></a>${delBtn}</td>
       </tr>`;
     }
     if (!isNew && editingRowId !== id) {

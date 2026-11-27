@@ -1348,17 +1348,46 @@ function transferRowsToDelete(db, companyId, row) {
   return [row];
 }
 
-// 从最近删除恢复一条时要一起恢复的已删行（含它自己）。只有两户互转成对恢复；
+// 从最近删除恢复一条时要一起恢复的已删行（含它自己）。两户互转成对恢复；
 // 审批组仍是一行一行恢复（那条路有平台单打回 / 冲突闸门，另有规则）。
+// 手续费跟着它那笔转账回来（已删行的 fee_of_id 指向转账的原 id），排在最后——转账可能换了新 id，
+// 调用方插回手续费时要按 original_id → 新 id 改指向。手续费本身不能单独恢复，见 bankFeeRestoreBlock。
 function deletedRowsToRestore(db, companyId, deleted) {
-  if (!isInternalPairRow(deleted)) return [deleted];
-  return db
-    .prepare(
-      `SELECT * FROM bank_ledger_deleted
-       WHERE company_id = ? AND transfer_group_id = ? AND ${INTERNAL_PAIR_SQL}
-       ORDER BY id ASC`
-    )
-    .all(companyId, deleted.transfer_group_id);
+  const rows = isInternalPairRow(deleted)
+    ? db
+      .prepare(
+        `SELECT * FROM bank_ledger_deleted
+         WHERE company_id = ? AND transfer_group_id = ? AND ${INTERNAL_PAIR_SQL}
+         ORDER BY id ASC`
+      )
+      .all(companyId, deleted.transfer_group_id)
+    : [deleted];
+  if (Number(deleted.fee_of_id || 0)) return rows;
+  const originals = rows.map((r) => Number(r.original_id || 0)).filter(Boolean);
+  if (!originals.length) return rows;
+  let fees = [];
+  try {
+    fees = db
+      .prepare(
+        `SELECT * FROM bank_ledger_deleted
+         WHERE company_id = ? AND fee_of_id IN (${originals.map(() => "?").join(", ")})
+         ORDER BY id ASC`
+      )
+      .all(companyId, ...originals);
+  } catch (_) {
+    fees = []; // 老库没有 fee_of_id 列
+  }
+  const seen = new Set(rows.map((r) => r.id));
+  return [...rows, ...fees.filter((f) => !seen.has(f.id))];
+}
+
+// 直接点恢复一条手续费：它那笔转账已经回到账上（老数据：转账先恢复、手续费落在回收站）才放行，
+// 否则拒绝——手续费只能跟着转账恢复。返回拒绝原因，放行返回空串。
+function bankFeeRestoreBlock(db, companyId, deleted) {
+  const parentId = Number(deleted?.fee_of_id || 0);
+  if (!parentId) return "";
+  const live = db.prepare("SELECT 1 FROM bank_ledger WHERE id = ? AND company_id = ?").get(parentId, companyId);
+  return live ? "" : "手续费跟着它那笔转账恢复：请在最近删除里恢复那笔转账";
 }
 
 // opts.excludeLedgerId / excludeGroupId 只给恢复路径用：那时被恢复的行已经插回去了，
@@ -1787,6 +1816,8 @@ module.exports = {
   deletedRowsToRestore,
   BANK_FEE_STATUS,
   feeFor,
+  feeRowsFor,
+  bankFeeRestoreBlock,
   insertTransferFee,
   nowSql,
   normalizeSqlDateTime,
