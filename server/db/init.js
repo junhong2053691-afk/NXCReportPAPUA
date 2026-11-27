@@ -207,6 +207,13 @@ function migrate(database) {
   } catch (e) {
     console.warn("[db] companies platform_writeback column:", e.message);
   }
+  // 转账手续费（CONTEXT.md「提现 / 转账手续费」）：我方户口每转出一笔多扣这个数，0 = 不记。
+  // 老公司迁移后就是 0.5（PNG 银行每笔 K0.50）。
+  try {
+    ensureColumn(database, "companies", "transfer_fee", "REAL NOT NULL DEFAULT 0.5");
+  } catch (e) {
+    console.warn("[db] companies transfer_fee column:", e.message);
+  }
   ensureIndex(database, "idx_customers_company_id", "CREATE INDEX idx_customers_company_id ON customers(company_id)");
   ensureIndex(
     database,
@@ -362,6 +369,19 @@ function migrate(database) {
     ensureColumn(database, "bank_ledger", "transfer_group_id", "TEXT NOT NULL DEFAULT ''");
   } catch (e) {
     console.warn("[db] bank_ledger transfer_group_id:", e.message);
+  }
+  // 手续费行（status = 'bank fee'）指向它那笔转账的 ledger id，普通行为 0。删除 / 恢复 / 改户口
+  // 靠它找到「这笔转账的手续费」（拆分一批有多笔自付，组号分不出哪笔费属于哪行）。
+  try {
+    ensureColumn(database, "bank_ledger", "fee_of_id", "INTEGER NOT NULL DEFAULT 0");
+    ensureColumn(database, "bank_ledger_deleted", "fee_of_id", "INTEGER NOT NULL DEFAULT 0");
+    ensureIndex(
+      database,
+      "idx_ledger_fee_of",
+      "CREATE INDEX idx_ledger_fee_of ON bank_ledger(company_id, fee_of_id)"
+    );
+  } catch (e) {
+    console.warn("[db] bank_ledger fee_of_id:", e.message);
   }
   // 单据 REF（lib/slipRef.js，CONTEXT.md「单据 REF」）：充值审批进银行时写入，规范化后查重。
   // 老流水留空、不回填。回收站同列，恢复时照原样带回去。

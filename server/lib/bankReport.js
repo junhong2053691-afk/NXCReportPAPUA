@@ -25,7 +25,12 @@ const STATUS_LABELS = {
   amopay: "AMOPAY",
   "test in": "TEST IN",
   "test out": "TEST OUT",
+  "bank fee": "BANK FEE",
 };
+
+// 转账手续费，只有 bankApply.insertTransferFee 写（CONTEXT.md「提现 / 转账手续费」）。
+// 日报单独一行 BANK FEE；不进 TRANSACTION、渠道 COUNT、WIN/LOSE；余额与渠道 OUTFLOW 照算。
+const BANK_FEE_STATUS = "bank fee";
 
 // 余额校正，只有 bankApply.adjustBankBalance 写（CONTEXT.md「余额校正（ADJUSTMENT）」）。
 const ADJUSTMENT_STATUS = "adjustment";
@@ -42,6 +47,7 @@ const TOTAL_OUTFLOW_STATUSES = new Set([
   "exchange",
   "bank trf",
   "test out",
+  "bank fee",
 ]);
 
 // 与 bankApply.C_STATUS_DEFAULTS 同步：PAPUA 不预置往来方（原版是 4 家澳洲公司简称 + LH）。
@@ -294,9 +300,11 @@ function computeBankDailyReport(db, companyId, opts = {}) {
     totalIn += amountIn + trfAmount;
     totalOut += amountOut + helpAmount;
 
+    const isBankFee = status === BANK_FEE_STATUS;
     const bank = bankMap.get(row.bank_account_id);
     if (bank) {
-      bank.tx_count += 1;
+      // 一笔提现在渠道 COUNT 里只算 1，它的手续费不另数。
+      if (!isBankFee) bank.tx_count += 1;
       if ((status === "deposit" || status === "amopay") && amountIn > 0) bank.deposit_count += 1;
       bank.day_in += amountIn + trfAmount;
       bank.day_out += amountOut + helpAmount;
@@ -308,7 +316,8 @@ function computeBankDailyReport(db, companyId, opts = {}) {
     // TRANSACTION = 充值（DEP COUNT 那几种 status）与提现以外的所有流水笔数，带不带 USERNAME
     // 都算（2026-11-10 用户按运营 Excel 确认：Excel 当天 TRANSACTION 22、DEP COUNT 38）。
     // 以前是「带 USERNAME 的笔数」，于是永远 ≥ DEP COUNT，和 Excel 对不上。
-    if (status !== "deposit" && status !== "amopay" && status !== "withdraw") transactionCount += 1;
+    // 手续费不算（否则每付一笔提现 TRANSACTION 凭空 +1，和 Excel 对不上）。
+    if (status !== "deposit" && status !== "amopay" && status !== "withdraw" && !isBankFee) transactionCount += 1;
 
     // HELP TRF 列的钱同样是这笔流水的金额，只是没走我方银行账户，STATUS 汇总照常计入
     // （Excel 的 WITHDRAW 合计含 HELP TRF 那几笔）。前端 splitHelpTrf 按 status 决定它
@@ -334,6 +343,7 @@ function computeBankDailyReport(db, companyId, opts = {}) {
     if (status === "redeposit") addReport(report, "redeposit", 0, 1);
     if (status === "test in") addReport(report, "test in", inTotal, inTotal > 0 ? 1 : 0);
     if (status === "test out") addReport(report, "test out", -outTotal, outTotal > 0 ? 1 : 0);
+    if (isBankFee) addReport(report, BANK_FEE_STATUS, -outTotal, outTotal > 0 ? 1 : 0);
 
     // DEP COUNT 含 unclaim（2026-11-14）；TRANSACTION 上面照旧也数 unclaim，用户明确不剔。
     if (status === "deposit" || status === "amopay" || status === "unclaim") depCount += inTotal > 0 ? 1 : 0;
@@ -378,6 +388,7 @@ function computeBankDailyReport(db, companyId, opts = {}) {
     { leftLabel: "EXPENSES", leftValue: report.expenses?.amount || 0, leftBlocked: blockedExpense, rightLabel: "TEST IN", rightValue: report["test in"]?.amount || 0, rightIsMetric: false },
     { leftLabel: "EXCHANGE", leftValue: report.exchange?.amount || 0, rightLabel: "REDEP", rightValue: report.redeposit?.count || 0, rightIsMetric: true },
     { leftLabel: "TEST OUT", leftValue: report["test out"]?.amount || 0, rightLabel: "", rightValue: 0, rightIsMetric: true },
+    { leftLabel: "BANK FEE", leftValue: report[BANK_FEE_STATUS]?.amount || 0, rightLabel: "", rightValue: 0, rightIsMetric: true },
   ];
 
   const reportRows = [
@@ -392,6 +403,7 @@ function computeBankDailyReport(db, companyId, opts = {}) {
     report.redeposit || { key: "redeposit", label: "REDEPOSIT", amount: 0, count: 0, isMetric: true },
     report["test in"] || { key: "test in", label: "TEST IN", amount: 0, count: 0 },
     report["test out"] || { key: "test out", label: "TEST OUT", amount: 0, count: 0 },
+    report[BANK_FEE_STATUS] || { key: BANK_FEE_STATUS, label: "BANK FEE", amount: 0, count: 0 },
     { key: "transaction", label: "TRANSACTION", amount: transactionCount, count: transactionCount, isMetric: true },
     { key: "dep_count", label: "DEP COUNT", amount: depCount, count: depCount, isMetric: true },
     { key: "wd_count", label: "W/D COUNT", amount: wdCount, count: wdCount, isMetric: true },

@@ -1758,6 +1758,8 @@ tr:hover .bank-bal-btns { opacity: 1; }
 .status-cashin, .status-cash-in       { --st-default: var(--primary); }
 /* 中性族 —— 不需要注意力 */
 .status-expenses, .status-other       { --st-default: var(--muted); }
+/* 转账手续费（系统自动记，CONTEXT.md「提现 / 转账手续费」）：和 expenses 同族，略偏红表示是出账 */
+.status-bank-fee                      { --st-default: color-mix(in srgb, var(--muted) 78%, var(--red) 22%); }
 /* unclaim 用偏冷的灰与 expenses/other 区分。
    ⚠ 不能用 color-mix(..., transparent)：半透明的 --st 再去和 --text
    混合会被冲淡，实测浅色下只有 3.68:1，不达 AA。--st 必须始终不透明。 */

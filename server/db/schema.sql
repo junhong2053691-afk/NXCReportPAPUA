@@ -99,6 +99,8 @@ CREATE TABLE IF NOT EXISTS bank_ledger (
   transfer_group_id TEXT NOT NULL DEFAULT '',
   -- 充值单据上的 REF（lib/slipRef.js）：规范化后存，同公司 deposit 不能重复。老流水为空。
   slip_ref TEXT NOT NULL DEFAULT '',
+  -- 手续费行（status = 'bank fee'）指向它那笔转账的 id，普通行为 0（CONTEXT.md「提现 / 转账手续费」）。
+  fee_of_id INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -129,6 +131,7 @@ CREATE TABLE IF NOT EXISTS bank_ledger_deleted (
   auto_generated INTEGER NOT NULL DEFAULT 0,
   transfer_group_id TEXT NOT NULL DEFAULT '',
   slip_ref TEXT NOT NULL DEFAULT '',
+  fee_of_id INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL DEFAULT '',
   updated_at TEXT NOT NULL DEFAULT '',
   deleted_at TEXT NOT NULL DEFAULT (datetime('now')),

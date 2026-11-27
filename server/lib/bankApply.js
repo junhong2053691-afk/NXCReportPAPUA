@@ -32,7 +32,9 @@ const ACCOUNT_KINDS = ["nominee"];
 const C_STATUS_DEFAULTS = [];
 
 const IN_STATUSES = new Set(["deposit", "cash in", "new", "bank transfer", "unclaim", "redeposit", "amopay", "test in"]);
-const OUT_STATUSES = new Set(["withdraw", "wrong", "cash out", "give back", "expenses", "exchange", "bank trf", "test out"]);
+// bank fee 只由 insertTransferFee 写（CONTEXT.md「提现 / 转账手续费」），不进任何下拉 / 调钱白名单。
+const BANK_FEE_STATUS = "bank fee";
+const OUT_STATUSES = new Set(["withdraw", "wrong", "cash out", "give back", "expenses", "exchange", "bank trf", "test out", BANK_FEE_STATUS]);
 const PLATFORM_LEDGER_STATUSES = new Set(["deposit", "withdraw", "cash in"]);
 
 function nowSql() {
@@ -302,13 +304,15 @@ function logAccountEvent(db, { companyId, bankAccountId, event, note, user }) {
 function insertLedger(db, row) {
   // 单据 REF（lib/slipRef.js）：充值审批必有，提现 / 调钱选填；没有就不写这一列（默认空串）。
   const slipRef = String(row.slip_ref || "");
+  // fee_of_id 只有手续费行有；同理只在有值时才写，老测试夹具没有这一列也能跑。
+  const feeOfId = Number(row.fee_of_id || 0);
   const result = db
     .prepare(
       `INSERT INTO bank_ledger
         (bank_account_id, company_id, entry_time, tx_id, status, amount_in, amount_out,
          help_amount, trf_amount, bank_acc, username, name, c_status, other_info, remark,
-         auto_generated, transfer_group_id${slipRef ? ", slip_ref" : ""})
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${slipRef ? ", ?" : ""})`
+         auto_generated, transfer_group_id${slipRef ? ", slip_ref" : ""}${feeOfId ? ", fee_of_id" : ""})
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${slipRef ? ", ?" : ""}${feeOfId ? ", ?" : ""})`
     )
     .run(
       Number(row.bank_account_id || 0),
@@ -328,11 +332,45 @@ function insertLedger(db, row) {
       String(row.remark || ""),
       row.auto_generated ? 1 : 0,
       String(row.transfer_group_id || ""),
-      ...(slipRef ? [slipRef] : [])
+      ...(slipRef ? [slipRef] : []),
+      ...(feeOfId ? [feeOfId] : [])
     );
   const id = result.lastInsertRowid;
   if (row.bank_account_id) refreshBankBalance(db, Number(row.bank_account_id));
   return db.prepare("SELECT * FROM bank_ledger WHERE id = ?").get(id);
+}
+
+// ---- 转账手续费（CONTEXT.md「提现 / 转账手续费」，PAPUA 2026-11-27）--------------------
+// 公司设置的每笔手续费。老库 / 测试夹具没有 transfer_fee 列、或公司不存在 → 0（不记）。
+function feeFor(db, companyId) {
+  try {
+    const row = db.prepare("SELECT transfer_fee FROM companies WHERE id = ?").get(String(companyId || ""));
+    return cents(row?.transfer_fee) > 0 ? cents(row.transfer_fee) / 100 : 0;
+  } catch (_) {
+    return 0;
+  }
+}
+
+// 给我方户口转出的一笔（parentRow，刚写进 bank_ledger 的那行）记手续费。**所有扣费点只调这一个**。
+// 设置为 0、或那笔没绑我方户口 → 什么都不写，返回 null。
+// 不挂 tx_id：已付 / 防重锁 / 恢复冲突都按 tx_id 找行，手续费混进去会被当成同一张单的另一笔。
+function insertTransferFee(db, companyId, parentRow) {
+  const fee = feeFor(db, companyId);
+  const bankId = Number(parentRow?.bank_account_id || 0);
+  if (!fee || !bankId || !parentRow?.id) return null;
+  return insertLedger(db, {
+    bank_account_id: bankId,
+    company_id: companyId,
+    entry_time: parentRow.entry_time,
+    tx_id: "",
+    ...mapAmountFields("out", BANK_FEE_STATUS, fee),
+    bank_acc: parentRow.bank_acc || "",
+    name: "",
+    other_info: `bank fee for #${parentRow.id}`,
+    auto_generated: Number(parentRow.auto_generated) ? 1 : 0,
+    transfer_group_id: parentRow.transfer_group_id || "",
+    fee_of_id: parentRow.id,
+  });
 }
 
 function markBalanceLog(db, bankAccountId, txId, amount) {
@@ -992,6 +1030,10 @@ function approvePendingTx(db, companyId, txId, body, actor) {
       auto_generated: 1,
       slip_ref: slipRef,
     });
+    // 提现从我方户口付出去 = 一笔银行转账，记手续费（充值是进账，不扣）。
+    // 本户行刻意不加组号：带组号的 auto 行会被 splitPendingForRow 当成拆分批次。
+    // 手续费靠 fee_of_id 跟它走（ledgerRowsToDelete 一起删）。
+    const feeRow = isDep ? null : insertTransferFee(db, companyId, ledger);
     markBalanceLog(db, bankId, pending.tx_id, pending.amount);
     db.prepare(
       `UPDATE bank_tx_pending SET state='approved', bank_account_id=?, approve_mode='bank',
@@ -999,7 +1041,7 @@ function approvePendingTx(db, companyId, txId, body, actor) {
         decided_at=datetime('now'), decided_by=? WHERE id=?`
     ).run(bankId, entryTime, approvedBy, approvedBy, pending.id);
     rememberSlipRef();
-    finishAudit([ledger], "bank");
+    finishAudit(feeRow ? [ledger, feeRow] : [ledger], "bank");
     return { ledger, pending };
   });
 }
@@ -1200,8 +1242,43 @@ function isInternalPairRow(row) {
     && (st === "bank trf" || st === "bank transfer");
 }
 
-// 删除一条流水时要一起删的行（含它自己）。
+// 删除一条流水时要一起删的行（含它自己）。手续费跟着它那笔转账走（CONTEXT.md「提现 / 转账手续费」）：
+// 删转账带上它的手续费；从手续费那行点删除，等于删它那笔转账。
 function ledgerRowsToDelete(db, companyId, row) {
+  const feeOfId = Number(row?.fee_of_id || 0);
+  if (feeOfId) {
+    const parent = db.prepare("SELECT * FROM bank_ledger WHERE id = ? AND company_id = ?").get(feeOfId, companyId);
+    if (parent) return ledgerRowsToDelete(db, companyId, parent);
+  }
+  const rows = transferRowsToDelete(db, companyId, row);
+  const seen = new Set(rows.map((r) => r.id));
+  for (const fee of feeRowsFor(db, companyId, rows.map((r) => r.id))) {
+    if (!seen.has(fee.id)) {
+      seen.add(fee.id);
+      rows.push(fee);
+    }
+  }
+  return rows;
+}
+
+// 这些流水的手续费行。老库没有 fee_of_id 列就是没有手续费。
+function feeRowsFor(db, companyId, ids) {
+  const list = ids.map(Number).filter(Boolean);
+  if (!list.length) return [];
+  try {
+    return db
+      .prepare(
+        `SELECT * FROM bank_ledger
+         WHERE company_id = ? AND fee_of_id IN (${list.map(() => "?").join(", ")})
+         ORDER BY id ASC`
+      )
+      .all(companyId, ...list);
+  } catch (_) {
+    return [];
+  }
+}
+
+function transferRowsToDelete(db, companyId, row) {
   if (Number(row.auto_generated) && row.transfer_group_id) {
     return db
       .prepare(
@@ -1637,6 +1714,9 @@ module.exports = {
   restoreConflictForDeleted,
   ledgerRowsToDelete,
   deletedRowsToRestore,
+  BANK_FEE_STATUS,
+  feeFor,
+  insertTransferFee,
   nowSql,
   normalizeSqlDateTime,
 };

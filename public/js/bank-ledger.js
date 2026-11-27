@@ -73,7 +73,7 @@
   ];
   const PROBLEM_OPTIONS = ["进错钱", "金额不对", "重复入账", "客户认领", "需要检查", "其他问题"];
 
-  const OUT_STATUSES = new Set(["withdraw", "wrong", "cash out", "give back", "expenses", "exchange", "bank trf", "test out"]);
+  const OUT_STATUSES = new Set(["withdraw", "wrong", "cash out", "give back", "expenses", "exchange", "bank trf", "test out", "bank fee"]);
   // Manual IN/OUT must expose the complete directional status sets. Keep the
   // order aligned with the status settings so the dropdown is predictable.
   // 调钱入账没有 bank transfer：它只作为两户互转的另一半由系统写（CONTEXT.md「两户互转」）。

@@ -80,6 +80,8 @@
     amopay: { accent: "#a855f7", tint: "rgba(168,85,247,.12)", text: "#6b21a8" },
     "test in": { accent: "#059669", tint: "rgba(5,150,105,.12)", text: "#047857" },
     "test out": { accent: "#f97316", tint: "rgba(249,115,22,.13)", text: "#9a3412" },
+    // 转账手续费只由系统写，刻意不进 STATUS_LIST（否则下拉里能选）；显示名走 statusLabel 的默认大写。
+    "bank fee": { accent: "#78716c", tint: "rgba(120,113,108,.12)", text: "#57534e" },
   };
   function hexToRgba(hex, alpha) {
     const m = String(hex || "").trim().match(/^#?([0-9a-f]{6})$/i);

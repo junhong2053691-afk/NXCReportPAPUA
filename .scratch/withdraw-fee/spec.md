@@ -27,7 +27,7 @@ PNG 银行每笔转账收手续费（默认 K0.50），后台不记，账上余�
 
 手续费行的形状：`status='bank fee'`、`amount_out = 公司当时的 transfer_fee`、其余金额 0、`bank_account_id` / `bank_acc` = 那笔转账的户口、
 `transfer_group_id` = 那笔转账的组号、`auto_generated` = 那笔转账的值、`fee_of_id` = 那笔转账的 id、`entry_time` 同那笔转账、
-`c_status` / `username` 空、`tx_id` 同那笔转账（方便按单查，但「已付」只加 `withdraw`，不受影响）。
+`c_status` / `username` 空、**`tx_id` 空**（实现 01 时改：已付 / 防重锁 / 恢复冲突 / `otherLedgerForTx` 都按 tx_id 找行，费行挂单号会被当成同一张单的另一笔）。
 
 ## 3. 后端
 
@@ -41,7 +41,7 @@ PNG 银行每笔转账收手续费（默认 K0.50），后台不记，账上余�
 
 | 入口 | 位置 | 做法 |
 |---|---|---|
-| 审批「本户」 | `approvePendingTx` bank 分支（~972） | 写 withdraw 行后调 `insertTransferFee`。本户行目前**没有组号**，改为写一个 `trf_...` 组号（`ledgerRowsToDelete` 才会整组删） |
+| 审批「本户」 | `approvePendingTx` bank 分支（~972） | 写 withdraw 行后调 `insertTransferFee`。本户行**不加组号**（实现 01 时改：带组号的 auto withdraw 行会被 `splitPendingForRow` 当成拆分批次）；`ledgerRowsToDelete` 改成按 `fee_of_id` 带上手续费 |
 | 拆分调钱自付行 | `help_split` 分支（~828） | 每个自付行各调一次；协助方行不调 |
 | 两户互转 | `insertInternalTransferPair`（1310） | 给「从」户那条调一次。调钱弹窗与转出封禁户余额（转回本公司）共用此函数，自动覆盖 |
 | 转出封禁户余额 → 别家 | `drainBannedAccount`（1453） | `cash out` 行后调一次。**转出金额 = 余额 − 手续费**（转回本公司那条路同样），余额 ≤ 手续费时拒绝 |

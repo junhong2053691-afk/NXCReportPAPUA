@@ -4,7 +4,7 @@ spec：`../spec.md`；规矩：`CONTEXT.md`「提现 / 转账手续费（BANK FE
 
 | # | ticket | 阻塞 | 状态 |
 |---|---|---|---|
-| 01 | [本户审批记手续费（tracer bullet）](01-approve-bank-records-fee.md) | — | 待做 |
+| 01 | [本户审批记手续费（tracer bullet）](01-approve-bank-records-fee.md) | — | 已实现，未提交 |
 | 02 | [本户余额拦死 + 选银行看余额](02-balance-hard-block-bank.md) | 01 | 待做 |
 | 03 | [拆分调钱扣费 + 合并拦死](03-split-fee-and-block.md) | 02 | 待做 |
 | 04 | [互转 / 封禁户转出 / 调钱弹窗](04-transfers-drain-modal.md) | 01 | 待做 |

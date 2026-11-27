@@ -874,15 +874,16 @@ function runAtomic(db, fn) {
 }
 
 function archiveDeletedLedger(db, row, user) {
-  // 单据 REF 只有一部分 deposit 有；没有就不写这一列（默认空串）。
+  // 单据 REF 只有一部分 deposit 有；没有就不写这一列（默认空串）。fee_of_id 同理（只有手续费行有）。
   const slipRef = String(row.slip_ref || "");
+  const feeOfId = Number(row.fee_of_id || 0);
   const result = db.prepare(`
     INSERT INTO bank_ledger_deleted
       (original_id, bank_account_id, company_id, entry_time, tx_id, status,
        amount_in, amount_out, help_amount, trf_amount, bank_acc, username, name,
        c_status, other_info, remark, auto_generated, transfer_group_id,
-       created_at, updated_at, deleted_by${slipRef ? ", slip_ref" : ""})
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${slipRef ? ", ?" : ""})
+       created_at, updated_at, deleted_by${slipRef ? ", slip_ref" : ""}${feeOfId ? ", fee_of_id" : ""})
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${slipRef ? ", ?" : ""}${feeOfId ? ", ?" : ""})
   `).run(
     row.id,
     row.bank_account_id,
@@ -905,7 +906,8 @@ function archiveDeletedLedger(db, row, user) {
     row.created_at || "",
     row.updated_at || "",
     user || "",
-    ...(slipRef ? [slipRef] : [])
+    ...(slipRef ? [slipRef] : []),
+    ...(feeOfId ? [feeOfId] : [])
   );
   return result.lastInsertRowid;
 }
@@ -1363,11 +1365,15 @@ router.delete("/ledger/:id", (req, res) => {
   const rowsToDelete = ledgerRowsToDelete(db, cid, existing);
   const adjDeleteBlock = adjustmentRowsGuard(db, req, cid, rowsToDelete);
   if (adjDeleteBlock) return res.status(adjDeleteBlock.status).json({ error: adjDeleteBlock.error });
+  // 从手续费那行点删除 = 删它那笔转账；打回平台单要按那笔转账判断（手续费不挂平台单号）。
+  const primary = Number(existing.fee_of_id || 0)
+    ? rowsToDelete.find((row) => row.id === Number(existing.fee_of_id)) || existing
+    : existing;
   const result = runAtomic(db, () => {
     const archivedIds = rowsToDelete.map((row) => archiveDeletedLedger(db, row, actor(req)));
     const deleteStmt = db.prepare("DELETE FROM bank_ledger WHERE id = ? AND company_id = ?");
     rowsToDelete.forEach((row) => deleteStmt.run(row.id, cid));
-    const reopened = reopenPendingForLedger(db, existing);
+    const reopened = reopenPendingForLedger(db, primary);
     for (const row of rowsToDelete) refreshBankBalance(db, row.bank_account_id);
     appendAuditEvent(db, {
       companyId: cid,
@@ -1375,7 +1381,9 @@ router.delete("/ledger/:id", (req, res) => {
       source: "user",
       actor: actorFromRequest(req),
       summary: rowsToDelete.length > 1
-        ? `删除流水组 ${existing.transfer_group_id}（${rowsToDelete.length} 条）`
+        ? (primary.transfer_group_id
+          ? `删除流水组 ${primary.transfer_group_id}（${rowsToDelete.length} 条）`
+          : `删除账单流水 #${primary.id}（含手续费，${rowsToDelete.length} 条）`)
         : `删除账单流水 #${existing.id}`,
       reason,
       before: rowsToDelete.map((row) => pickFields(row, LEDGER_FIELDS)),
