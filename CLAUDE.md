@@ -197,6 +197,7 @@ $env:TUNNEL_EDGE_IP_VERSION="4"
 | 脚本 | 用途 |
 |---|---|
 | `scripts/check-api-access.js` | 改完盘方 IP 白名单后逐公司自检，**退出码 0 才允许启动服务** |
+| `scripts/print-platform-pending.js` | 真盘方演练第 ① 步：只读打印盘方 PENDING 单（默认 WITHDRAW）的字段清单与样本，**全部打码、没有不打码开关**，只发一次请求。`--company= --type= --status= --days= --rows=` |
 | `scripts/vacuumSnapshot.js` | `VACUUM INTO` 打一致快照。库是 WAL，**别直接拷 `.db`**（会丢未 checkpoint 的 WAL） |
 | `scripts/skipAllPending.js` | 批量清空 `bank_tx_pending` 积压。默认 dry-run，`--yes` 才写 |
 | `scripts/preview-telegram.js` | 把 `/balance` `/blocked` `/today` 各分支渲一遍并打印每行显示宽度，肉眼查排版。只读内存库 |
