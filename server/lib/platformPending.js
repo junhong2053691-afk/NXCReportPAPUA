@@ -228,7 +228,8 @@ async function rejectOnPlatform(companyId, pending, actorName, reason) {
   if (inflight.has(key)) throw httpError("这张单正在提交到平台，请稍候再看", 409);
   inflight.add(key);
   try {
-    const remarks = `NXC Report${actorName ? " " + actorName : ""}: ${String(reason || "").trim()}`.slice(0, 100);
+    const note = String(reason || "").trim();
+    const remarks = `NXC Report${actorName ? " " + actorName : ""}${note ? ": " + note : ""}`.slice(0, 100);
     const r = await apiCallOnce(
       UPDATE_MODULE,
       { id: pending.tx_id, status: "REJECTED", remarks },

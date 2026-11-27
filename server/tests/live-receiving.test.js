@@ -72,16 +72,20 @@ test("路由接线：专用端点在 PUT /:id 之前、只认 req.companyId、�
   assert.match(routes, /live_receiving: r\.live_receiving \? 1 : 0/);
 });
 
-// 把 bank-ledger.js 里的 depositBankOptionsHtml 抠出来，配上桩跑真实行为。
-function loadDepositBankOptionsHtml(live) {
+// 把 bank-ledger.js 里的 slipBankOf + depositBankOptionsHtml 抠出来，配上桩跑真实行为。
+// usable = 全部运营中的户（默认就是实时名单本身）。
+function loadDepositBankOptionsHtml(live, usable = live) {
   const src = fs.readFileSync(path.join(__dirname, "../../public/js/bank-ledger.js"), "utf8");
-  const start = src.indexOf("function depositBankOptionsHtml(");
-  const fn = src.slice(start, src.indexOf("\n  }\n", start) + 4);
-  const { bankSelectOptionsHtml } = require("../../public/js/ledger-bank-pick.js");
-  return new Function("window", "liveBanks", "pendingBankOptionsHtml", "tabLabel", "OTHER_BANKS",
-    `${fn}; return depositBankOptionsHtml;`)(
-    { bankSelectOptionsHtml },
+  const grab = (name) => {
+    const start = src.indexOf(`function ${name}(`);
+    return src.slice(start, src.indexOf("\n  }\n", start) + 4);
+  };
+  const { bankSelectOptionsHtml, bankForSlipAccount } = require("../../public/js/ledger-bank-pick.js");
+  return new Function("window", "liveBanks", "usableBanks", "pendingBankOptionsHtml", "tabLabel", "OTHER_BANKS",
+    `${grab("slipBankOf")}\n${grab("depositBankOptionsHtml")}; return depositBankOptionsHtml;`)(
+    { bankSelectOptionsHtml, bankForSlipAccount },
     () => live,
+    () => usable,
     () => "FULL_LIST",
     (b) => b.label,
     "__other__"
@@ -109,4 +113,37 @@ test("前端：恰好勾 1 户时预选它；勾 2～3 户不预选", () => {
   assert.doesNotMatch(two, /selected/, "2 户不预选");
   const three = loadDepositBankOptionsHtml([{ id: 11, label: "A" }, { id: 12, label: "B" }, { id: 13, label: "C" }])();
   assert.doesNotMatch(three, /selected/, "3 户不预选");
+});
+
+test("前端：单据 OCR 收款账号对上一个运营中户就预选它，优先于「只勾 1 户」", () => {
+  const live = [
+    { id: 11, label: "Alpha", account_number: "1111111111" },
+    { id: 12, label: "Beta", account_number: "0001393052" },
+  ];
+  const html = loadDepositBankOptionsHtml(live)({ ocr_account: "0001393052" });
+  assert.match(html, /value="12" translate="no" selected/);
+  assert.equal((html.match(/selected/g) || []).length, 1);
+  assert.match(html, /其他渠道…<\/option>$/, "仍留「其他渠道…」");
+
+  // 只勾 1 户，但单据说的是另一个实时户：按单据
+  const one = loadDepositBankOptionsHtml([live[0]], live)({ ocr_account: "1393052" });
+  assert.doesNotMatch(one, /value="11" translate="no" selected/);
+  assert.match(one, /value="12" translate="no" selected/, "不在实时名单里的户：给完整列表并选中它（前导 0 不算差别）");
+  assert.doesNotMatch(one, /其他渠道…/, "已经是完整列表，不用再留退路");
+
+  // 一个都没勾也照样按单据预选
+  const none = loadDepositBankOptionsHtml([], live)({ ocr_account: "0001393052" });
+  assert.match(none, /value="12" translate="no" selected/);
+});
+
+test("前端：单据账号对不上 / 对上多个 / 读出半截，回到原来的预选规则", () => {
+  const live = [{ id: 11, label: "Alpha", account_number: "1111111111" }];
+  const usable = [...live, { id: 12, label: "Beta", account_number: "2222222222" }, { id: 13, label: "Dup", account_number: "2222222222" }];
+  const build = loadDepositBankOptionsHtml(live, usable);
+  for (const ocr of ["9999999999", "2222222222", "0001", ""]) {
+    const html = build({ ocr_account: ocr });
+    assert.match(html, /value="11" translate="no" selected/, `ocr=${ocr}：照旧预选唯一的实时户`);
+    assert.equal((html.match(/selected/g) || []).length, 1);
+  }
+  assert.match(build(null), /value="11" translate="no" selected/, "没有行数据（老调用）不报错");
 });

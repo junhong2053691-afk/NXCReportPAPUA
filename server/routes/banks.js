@@ -57,6 +57,7 @@ const { setLiveReceiving } = require("../lib/bankLiveReceiving");
 const { crossCompanyPending } = require("../lib/crossCompanyPending");
 const { appealDeposits } = require("../lib/appealExport");
 const { fetchReceipt } = require("../lib/pendingReceipt");
+const { isSlipOcrRunning } = require("../services/slipOcr");
 const {
   savePendingSlipRef,
   resolveLedgerSlipRef,
@@ -82,6 +83,7 @@ const {
   ledgerRefs,
   pickFields,
   requireReason,
+  optionalReason,
 } = require("../lib/auditLog");
 
 
@@ -385,7 +387,8 @@ router.get("/pending-tx/all-companies", (req, res) => {
 router.get("/pending-tx", (req, res) => {
   const cid = companyId(req);
   const rows = listPendingTx(getDb(), cid);
-  res.json({ rows, count: rows.length });
+  // ocr_running：接单区据此决定挂不挂「单据识别中…」（services/slipOcr.js）。
+  res.json({ rows, count: rows.length, ocr_running: isSlipOcrRunning() });
 });
 
 // 客户付款单据（lib/pendingReceipt.js）：服务端代取盘方 CDN 上的图。按本公司 + 单号查，
@@ -497,7 +500,8 @@ router.post("/pending-tx/:txId/reject", async (req, res) => {
       return res.status(409).json({ error: WRITEBACK_INFLIGHT_MSG });
     }
     const actor = actorFromRequest(req);
-    const reason = requireReason(req.body);
+    // 原因选填（2026-11-27 用户要求：驳回只弹确认 / 取消，不填原因）；带了就照旧写进审计与盘方备注。
+    const reason = optionalReason(req.body);
     const { pending } = prepareReject(db, cid, req.params.txId);
     const platform = needsPlatformWriteback(db, cid, pending)
       ? await rejectOnPlatform(cid, pending, actorName(actor), reason)
@@ -970,13 +974,23 @@ router.post("/ledger", (req, res) => {
     bank_account_id = 0, entry_time = "", tx_id = "", status = "deposit",
     amount_in = 0, amount_out = 0, help_amount = 0, trf_amount = 0,
     bank_acc = "", username = "", name = "", c_status = "",
-    other_info = "", remark = "",
+    other_info = "", remark = "", slip_ref,
   } = req.body;
   const amounts = readLedgerAmounts({ amount_in, amount_out, help_amount, trf_amount }, ["amount_in", "amount_out", "help_amount", "trf_amount"]);
   if (!amounts) return res.status(400).json({ error: "金额必须是有效数字" });
   const ledgerStatus = normalizeLedgerStatus(status, amounts);
   if (!isValidStatusValue(ledgerStatus)) return res.status(400).json({ error: "STATUS 格式无效" });
   if (ledgerStatus === ADJUSTMENT_STATUS) return res.status(400).json({ error: ADJUSTMENT_ONLY_VIA_ADJUST });
+  // REF：和编辑同一套规矩（deposit 查重，其余选填）。以前这里直接丢掉 slip_ref。
+  let slipRef = "";
+  try {
+    slipRef = resolveLedgerSlipRef(db, cid, { id: 0, tx_id: String(tx_id).trim(), slip_ref: "", status: "" }, {
+      status: ledgerStatus,
+      raw: slip_ref,
+    }) || "";
+  } catch (e) {
+    return res.status(e.status || 400).json({ error: e.message, code: e.code });
+  }
   const finalBankAccountId = ledgerStatus === "redeposit" ? 0 : Number(bank_account_id);
   const finalBankAcc = ledgerStatus === "redeposit" ? "" : String(bank_acc).trim();
 
@@ -1006,15 +1020,16 @@ router.post("/ledger", (req, res) => {
     if (c_status) upsertCStatusOptions(db, cid, String(c_status).trim(), null);
     const result = db.prepare(`
       INSERT INTO bank_ledger
-        (bank_account_id, company_id, entry_time, tx_id, status, amount_in, amount_out, help_amount, trf_amount, bank_acc, username, name, c_status, other_info, remark, auto_generated)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+        (bank_account_id, company_id, entry_time, tx_id, status, amount_in, amount_out, help_amount, trf_amount, bank_acc, username, name, c_status, other_info, remark, auto_generated${slipRef ? ", slip_ref" : ""})
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0${slipRef ? ", ?" : ""})
     `).run(
       finalBankAccountId, cid,
       normalizedEntryTime || nowSql(),
       String(tx_id).trim(), ledgerStatus, amounts.amount_in, amounts.amount_out,
       amounts.help_amount, amounts.trf_amount,
       finalBankAcc, String(username).trim(), String(name).trim(),
-      String(c_status).trim(), String(other_info).trim(), String(remark).trim()
+      String(c_status).trim(), String(other_info).trim(), String(remark).trim(),
+      ...(slipRef ? [slipRef] : [])
     );
     const saved = db.prepare("SELECT * FROM bank_ledger WHERE id = ?").get(result.lastInsertRowid);
     if (finalBankAccountId) refreshBankBalance(db, finalBankAccountId);

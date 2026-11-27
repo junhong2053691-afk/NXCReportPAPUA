@@ -5,7 +5,7 @@
 // 两个数字对不上。与用户确认：**固定顺序，不重排**，标签不加位置序号。
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { bankSelectOptionsHtml } = require("../../public/js/ledger-bank-pick");
+const { bankSelectOptionsHtml, sameSlipAccount, bankForSlipAccount } = require("../../public/js/ledger-bank-pick");
 
 const banks = [
   { id: 31, label: "1. Ubank JASON (JASON LANGTRY)" },
@@ -32,6 +32,28 @@ test("selected 只标给定的那个户口；不给就不预选（不默认上�
   const html = bankSelectOptionsHtml(banks, labelOf, 37);
   assert.match(html, /value="37" translate="no" selected/);
   assert.equal((html.match(/selected/g) || []).length, 1);
+});
+
+test("单据收款账号比对：只比数字、忽略前导 0；少于 5 位不认", () => {
+  assert.equal(sameSlipAccount("0001393052", "1393052"), true);
+  assert.equal(sameSlipAccount("BSP 0001-393-052", "0001393052"), true);
+  assert.equal(sameSlipAccount("0001393052", "0001393053"), false);
+  assert.equal(sameSlipAccount("1234", "1234"), false, "太短不认");
+  assert.equal(sameSlipAccount("", ""), false);
+});
+
+test("按单据收款账号找户口：恰好一个对上才返回", () => {
+  const list = [
+    { id: 1, account_number: "0001393052" },
+    { id: 2, account_number: "7777777777" },
+    { id: 3, account_number: "7777777777" },
+    { id: 4, account_number: "" },
+  ];
+  assert.equal(bankForSlipAccount(list, "1393052")?.id, 1);
+  assert.equal(bankForSlipAccount(list, "7777777777"), null, "资料重复：不替员工挑");
+  assert.equal(bankForSlipAccount(list, "5555555555"), null);
+  assert.equal(bankForSlipAccount(list, ""), null);
+  assert.equal(bankForSlipAccount(null, "1393052"), null);
 });
 
 test("户口名转义，标记 translate=no（租户数据不进翻译）", () => {

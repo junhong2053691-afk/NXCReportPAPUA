@@ -22,7 +22,7 @@ const {
   runAtomic,
   systemActor,
 } = require("./auditLog");
-const { requiredSlipRefForApproval, withPendingSlipRefFlags } = require("./slipRef");
+const { requiredSlipRefForApproval, optionalSlipRef, withPendingSlipRefFlags } = require("./slipRef");
 
 // PAPUA 2026-11-18 起不再区分渠道类型（原 payment_gateway / ghost / nominee）：新建一律 nominee，
 // 接口不再接受 account_kind，启动迁移把老数据也归成 nominee。
@@ -300,7 +300,7 @@ function logAccountEvent(db, { companyId, bankAccountId, event, note, user }) {
 }
 
 function insertLedger(db, row) {
-  // 单据 REF（lib/slipRef.js）只有充值审批进银行时才有；没有就不写这一列（默认空串）。
+  // 单据 REF（lib/slipRef.js）：充值审批必有，提现 / 调钱选填；没有就不写这一列（默认空串）。
   const slipRef = String(row.slip_ref || "");
   const result = db
     .prepare(
@@ -783,7 +783,11 @@ function prepareApproval(db, companyId, txId, body) {
 
   // 单据 REF（CONTEXT.md「单据 REF」）：充值进银行必须有单据、有 REF、不重复。放在预检里，
   // 盘方回写之前就拦下；approvePendingTx 在写账前同步再跑一遍，两次之间插不进别的审批。
-  const slipRef = requiredSlipRefForApproval(db, pending, mode, body.slip_ref);
+  // 提现的 REF（我方付款回执）选填、不查重；请求没带就用接单区存下的草稿。REDEP 没有真钱出去，不记。
+  const isWithdraw = String(pending.tx_type || "").toUpperCase() === "WITHDRAW";
+  const slipRef = isWithdraw
+    ? (mode === "redeposit" ? "" : optionalSlipRef(body.slip_ref === undefined ? pending.slip_ref : body.slip_ref))
+    : requiredSlipRefForApproval(db, pending, mode, body.slip_ref);
 
   // 这次审批会不会把单关掉：拆分调钱只有付满那一批才关，别的模式一次关。
   const closes = mode === "help_split" ? paidCents + splitBatchCents >= cents(pending.amount) : true;
@@ -814,6 +818,11 @@ function approvePendingTx(db, companyId, txId, body, actor) {
       refs: pendingRefs(saved, ledgers),
     });
   };
+  // 实际入账的 REF 记回待审单（请求带的可能和草稿不同）。没有 REF 的单不碰这一列。
+  // 在 finishAudit 之前调，审计的 after 快照才带得上。
+  const rememberSlipRef = () => {
+    if (slipRef) db.prepare("UPDATE bank_tx_pending SET slip_ref = ? WHERE id = ?").run(slipRef, pending.id);
+  };
 
   return runAtomic(db, () => {
     if (mode === "help_split") {
@@ -835,6 +844,7 @@ function approvePendingTx(db, companyId, txId, body, actor) {
           remark,
           auto_generated: 1,
           transfer_group_id: splitGroupId,
+          slip_ref: slipRef,
         }));
       });
       splitRows.forEach((row, index) => {
@@ -855,8 +865,10 @@ function approvePendingTx(db, companyId, txId, body, actor) {
           remark,
           auto_generated: 1,
           transfer_group_id: splitGroupId,
+          slip_ref: slipRef,
         }));
       });
+      rememberSlipRef();
       const summary = splitSummaryForTx(db, companyId, pending.tx_id);
       // 防重锁：第一批写下就够了（INSERT OR IGNORE），之后的批次不动它。
       markBalanceLog(db, summary.bankAccountId, pending.tx_id, pending.amount);
@@ -944,8 +956,10 @@ function approvePendingTx(db, companyId, txId, body, actor) {
         remark,
         auto_generated: 1,
         transfer_group_id: "",
+        slip_ref: slipRef,
       });
       markBalanceLog(db, bankId || 0, pending.tx_id, pending.amount);
+      rememberSlipRef();
       db.prepare(
         `UPDATE bank_tx_pending SET state='approved', bank_account_id=?, approve_mode='help',
           c_status=?, approved_entry_time=?, approved_at=datetime('now'), approved_by=?,
@@ -984,10 +998,7 @@ function approvePendingTx(db, companyId, txId, body, actor) {
         approved_entry_time=?, approved_at=datetime('now'), approved_by=?,
         decided_at=datetime('now'), decided_by=? WHERE id=?`
     ).run(bankId, entryTime, approvedBy, approvedBy, pending.id);
-    // 实际入账的 REF 记回待审单（请求带的可能和草稿不同）。没有 REF 的单不碰这一列。
-    if (slipRef) {
-      db.prepare("UPDATE bank_tx_pending SET slip_ref = ? WHERE id = ?").run(slipRef, pending.id);
-    }
+    rememberSlipRef();
     finishAudit([ledger], "bank");
     return { ledger, pending };
   });
@@ -1296,9 +1307,9 @@ function makeTransferGroupId() {
 // 两户互转（CONTEXT.md）写账的唯一一份：「从」户 bank trf 出 + 「到」户 bank transfer 入，金额相同、
 // C STATUS 空、同一组。调钱弹窗和「转出封禁户余额 → 本公司户口」共用。调用方在事务里调用、自己写审计，
 // 审计 refs 用 internalPairRefs，两条都登记（交易记录页 OPERATOR 列靠它找人）。
-function insertInternalTransferPair(db, companyId, { from, to, amount, entryTime, name = "", remark = "" }) {
+function insertInternalTransferPair(db, companyId, { from, to, amount, entryTime, name = "", remark = "", slipRef = "" }) {
   const groupId = makeTransferGroupId();
-  const common = { company_id: companyId, entry_time: entryTime, name, c_status: "", remark, auto_generated: 0, transfer_group_id: groupId };
+  const common = { company_id: companyId, entry_time: entryTime, name, c_status: "", remark, auto_generated: 0, transfer_group_id: groupId, slip_ref: slipRef };
   const out = insertLedger(db, {
     ...common,
     bank_account_id: from.id,
@@ -1331,6 +1342,8 @@ function submitTransfer(db, fromCompanyId, body, actor) {
   const isTestStatus = status === "test in" || status === "test out";
 
   if (!amount) throw Object.assign(new Error("金额无效"), { status: 400 });
+  // REF 选填、不查重（CONTEXT.md「单据 REF」）。校验放在存 C STATUS 选项之前。
+  const slipRef = optionalSlipRef(body.slip_ref);
   assertNotSelfCStatus(db, fromCompanyId, submittedCStatus);
 
   // REDEP 不绑银行、不动余额，与审批 / 手录 / 编辑一致（CONTEXT.md「REDEP」）：前端藏了 BANK 框，
@@ -1381,7 +1394,7 @@ function submitTransfer(db, fromCompanyId, body, actor) {
 
   return runAtomic(db, () => {
     if (toBank) {
-      const pair = insertInternalTransferPair(db, fromCompanyId, { from: bank, to: toBank, amount, entryTime, name, remark });
+      const pair = insertInternalTransferPair(db, fromCompanyId, { from: bank, to: toBank, amount, entryTime, name, remark, slipRef });
       appendAuditEvent(db, {
         companyId: fromCompanyId,
         action: "transfer.created",
@@ -1407,6 +1420,7 @@ function submitTransfer(db, fromCompanyId, body, actor) {
       remark,
       auto_generated: 0,
       transfer_group_id: groupId,
+      slip_ref: slipRef,
     });
 
     appendAuditEvent(db, {

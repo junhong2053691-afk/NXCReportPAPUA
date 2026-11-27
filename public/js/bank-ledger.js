@@ -1022,6 +1022,7 @@
   }
   let reasonModalResolve = null;
   let reasonModalLastFocus = null;
+  let reasonModalOptional = false;
 
   function closeReasonModal(value) {
     const modal = document.getElementById("reason-modal");
@@ -1029,7 +1030,8 @@
     modal.classList.remove("show");
     const resolve = reasonModalResolve;
     reasonModalResolve = null;
-    if (resolve) resolve(value || null);
+    // 取消 = null；原因选填（reasonOptional）时确认不填 = ""，调用方要用 === null 判断取消。
+    if (resolve) resolve(value == null ? null : value);
     if (reasonModalLastFocus && document.contains(reasonModalLastFocus)) reasonModalLastFocus.focus();
     reasonModalLastFocus = null;
   }
@@ -1044,7 +1046,7 @@
     document.getElementById("reason-modal-cancel")?.addEventListener("click", () => closeReasonModal(null));
     document.getElementById("reason-modal-confirm")?.addEventListener("click", () => {
       const value = String(input?.value || "").trim();
-      if (!value) {
+      if (!value && !reasonModalOptional) {
         if (error) error.textContent = "\u8bf7\u586b\u5199\u64cd\u4f5c\u539f\u56e0";
         input?.focus();
         return;
@@ -1074,6 +1076,10 @@
       detail.hidden = !options?.detail;
     }
     document.getElementById("reason-modal-confirm").textContent = options?.confirmLabel || "\u786e\u8ba4";
+    // \u539f\u56e0\u9009\u586b\uff1a\u53bb\u6389\u5fc5\u586b\u661f\u53f7\uff0c\u786e\u8ba4\u65f6\u5141\u8bb8\u7559\u7a7a\uff08\u7ed3\u679c\u662f ""\uff09\u3002
+    reasonModalOptional = Boolean(options?.reasonOptional);
+    document.querySelector('label[for="reason-modal-input"] span')?.toggleAttribute("hidden", reasonModalOptional);
+    input.placeholder = reasonModalOptional ? "\u9009\u586b\uff1a\u5199\u4e0b\u4e3a\u4ec0\u4e48\u4ecd\u7136\u6267\u884c" : "\u8bf7\u8bf4\u660e\u4e3a\u4ec0\u4e48\u6267\u884c\u6b64\u64cd\u4f5c";
     document.getElementById("reason-modal-error").textContent = "";
     document.getElementById("reason-modal-count").textContent = "0 / 500";
     input.value = "";
@@ -1550,23 +1556,41 @@
   function liveBanks() {
     return usableBanks().filter((b) => Number(b.live_receiving));
   }
-  function depositBankOptionsHtml() {
+  // 单据收款户预选（2026-11-27）：OCR 读出的收款账号恰好对上一个运营中渠道，就预选它，
+  // **优先于**「实时收款只勾 1 户」；那个户不在实时名单里（客户转进了旧户）就直接给完整列表并选中它。
+  // 仍只是预选，绝不自动审批。r 是这张平台单（带 ocr_account）。
+  function slipBankOf(r) {
+    return r && r.ocr_account ? window.bankForSlipAccount(usableBanks(), r.ocr_account) : null;
+  }
+  function depositBankOptionsHtml(r) {
     const live = liveBanks();
+    const slipBank = slipBankOf(r);
+    if (slipBank && !live.some((b) => b.id === slipBank.id)) {
+      return window.bankSelectOptionsHtml(usableBanks(), tabLabel, slipBank.id);
+    }
     if (!live.length) return pendingBankOptionsHtml();
-    const preset = live.length === 1 ? live[0].id : undefined;
+    const preset = slipBank ? slipBank.id : live.length === 1 ? live[0].id : undefined;
     return window.bankSelectOptionsHtml(live, tabLabel, preset)
       + `<option value="${OTHER_BANKS}">其他渠道…</option>`;
   }
-  // 实时名单变了：没动过的充值行就地换下拉；员工动过的行（data-dirty）与已展开完整列表的
+  // 实时名单变了 / OCR 读出了收款账号：没动过的充值行就地换下拉；员工动过的行（data-dirty）与已展开完整列表的
   // 不碰——正在选的东西不能在手里被换掉。
   // 正拿在手里（聚焦、下拉可能开着）的那个也不碰；选项没变就不写，免得下拉被无谓关掉。
+  function refreshDepositBankSelect(tr) {
+    if (!tr || tr.dataset.dirty === "1") return;
+    const sel = tr.querySelector("select.pend-bank-deposit:not([data-expanded])");
+    if (!sel || sel === document.activeElement) return;
+    const html = depositBankOptionsHtml(pendingRowData(tr));
+    // 不拿 innerHTML 比：浏览器把 selected 序列化成 selected=""，永远不相等，每轮都会白写一次。
+    if (sel.dataset.optionsHtml === html) return;
+    sel.innerHTML = html;
+    sel.dataset.optionsHtml = html;
+  }
   function refreshDepositBankSelects() {
-    const html = depositBankOptionsHtml();
-    document.querySelectorAll('#pending-tx-rows tr[data-txid]:not([data-dirty="1"]) select.pend-bank-deposit:not([data-expanded])')
-      .forEach((sel) => {
-        if (sel === document.activeElement || sel.innerHTML === html) return;
-        sel.innerHTML = html;
-      });
+    document.querySelectorAll("#pending-tx-rows tr[data-txid]").forEach((tr) => {
+      refreshDepositBankSelect(tr);
+      if (tr.querySelector(".pend-ref-input")) renderPendingRefNote(tr);
+    });
   }
   function saveLiveReceiving(ids) {
     if (liveSaving) return Promise.resolve();
@@ -1715,12 +1739,41 @@
   function pendingRowData(tr) {
     return pendingTxAll.find((r) => String(r.tx_id) === tr.dataset.txid) || null;
   }
+  // 服务端识别队列在不在跑（GET /pending-tx 的 ocr_running）：关掉了 / 引擎起不来时不挂「识别中」，
+  // 否则那个小标会永远挂着。
+  let slipOcrRunning = false;
+  // 这张充值单的当前单据还没识别完（还在队里，或失败了还会重试）。
+  function slipOcrPending(flags) {
+    if (!slipOcrRunning || !flags || flags.tx_type !== "DEPOSIT") return false;
+    const url = String(flags.attachment_url || "").trim();
+    if (!url) return false;
+    if (String(flags.ocr_attachment_url || "") !== url) return true;
+    return flags.ocr_status === "failed" && Number(flags.ocr_attempts) < 3;
+  }
+  // 单据 OCR 读出的金额 / 收款账号 和这一行对不对得上。审批前的二次确认与 REF 下面的小标共用这一份。
+  //   amount         单据金额 ≠ 平台单金额
+  //   account        单据收款账号 ≠ BANK 下拉所选户口的账号（户口没登记账号时不判）
+  //   accountMatched 两者对得上
+  function slipMismatches(tr, flags) {
+    const out = { amount: false, account: false, accountMatched: false };
+    if (!flags) return out;
+    if (flags.ocr_amount && centsOf(flags.ocr_amount) !== centsOf(flags.amount)) out.amount = true;
+    const bankSel = tr?.querySelector("select.pend-bank-deposit");
+    const bank = bankSel ? bankRows.find((b) => String(b.id) === bankSel.value) : null;
+    if (flags.ocr_account && bank && digitsOf(bank.account_number)) {
+      if (window.sameSlipAccount(bank.account_number, flags.ocr_account)) out.accountMatched = true;
+      else out.account = true;
+    }
+    return out;
+  }
   function refNoteParts(tr, flags, error) {
     const chips = [];
     const chip = (tone, html) => chips.push({ tone, html });
     const value = tr?.querySelector(".pend-ref-input")?.value.trim() ?? "";
-    if (error) chip("bad", `<span>${esc(error)}</span>`);
-    if (flags?.slip_ref_used_tx) chip("bad", `<span>REF 已入账过</span> <b translate="no">${esc(flags.slip_ref_used_tx)}</b>`);
+    // 服务端拦下的原因和「REF 已入账过」说的是同一件事时只留一条（真盘方演练：两条红字叠在一起）。
+    const usedTx = flags?.slip_ref_used_tx ? String(flags.slip_ref_used_tx) : "";
+    if (error && !(usedTx && error.includes(usedTx))) chip("bad", `<span>${esc(error)}</span>`);
+    if (usedTx) chip("bad", `<span>REF 已入账过</span> <b translate="no">${esc(usedTx)}</b>`);
     if (flags?.slip_ref_dup_tx) chip("warn", `<span>同 REF 待审单</span> <b translate="no">${esc(flags.slip_ref_dup_tx)}</b>`);
     if (flags) {
       if (flags.slip_ref_source === "ocr" && flags.slip_ref && value === flags.slip_ref) {
@@ -1734,14 +1787,18 @@
         chip("warn", "<span>没认出 REF，请对照单据手填</span>");
       } else if (flags.ocr_status === "failed" && Number(flags.ocr_attempts) >= 3 && !value) {
         chip("warn", "<span>自动识别失败，请手填</span>");
+      } else if (!value && slipOcrPending(flags)) {
+        // 单据刚进来、还在识别队列里：提示等几秒，免得员工手打一遍（手填的 OCR 就不再覆盖）。
+        chip("info", "<span>单据识别中…</span>");
       }
-      if (flags.ocr_amount && centsOf(flags.ocr_amount) !== centsOf(flags.amount)) {
+      if (slipMismatches(tr, flags).amount) {
         chip("bad", `<span>金额不符 · 单据</span> <b translate="no">PGK${esc(flags.ocr_amount)}</b>`);
       }
-      const bankSel = tr?.querySelector("select.pend-bank-deposit");
-      const bank = bankSel ? bankRows.find((b) => String(b.id) === bankSel.value) : null;
-      if (flags.ocr_account && bank && digitsOf(bank.account_number) && digitsOf(bank.account_number) !== digitsOf(flags.ocr_account)) {
+      const mismatch = slipMismatches(tr, flags);
+      if (mismatch.account) {
         chip("bad", `<span>收款户不符 · 单据</span> <b translate="no">BSP ${esc(flags.ocr_account)}</b>`);
+      } else if (mismatch.accountMatched) {
+        chip("info", "<span>收款户与单据一致</span>");
       }
     }
     const tone = chips.some((c) => c.tone === "bad") ? "bad" : chips.some((c) => c.tone === "warn") ? "warn" : chips.length ? "info" : "";
@@ -1749,14 +1806,21 @@
     return { html, tone };
   }
   function pendingRefHtml(r) {
-    if (r.tx_type !== "DEPOSIT") return "";
+    // 充值：单据 REF，进银行必填、查重。提现：我方付款回执 REF，选填、不查重（CONTEXT.md「单据 REF」）。
+    if (r.tx_type !== "DEPOSIT" && r.tx_type !== "WITHDRAW") return "";
+    const hint = r.tx_type === "DEPOSIT" ? "单据 REF" : "回执 REF（选填）";
     // 提示由 bindPendingTxRow 画（要看 BANK 下拉选了哪个户口）。
-    return `<label class="pend-ref"><span class="pend-ref-label">REF</span><input class="pend-ref-input mono" type="text" value="${esc(r.slip_ref || "")}" autocomplete="off" spellcheck="false" maxlength="60" placeholder="单据 REF" aria-label="单据 REF" translate="no"></label><span class="pend-ref-note" role="status" aria-live="polite"></span>`;
+    return `<label class="pend-ref"><span class="pend-ref-label">REF</span><input class="pend-ref-input mono" type="text" value="${esc(r.slip_ref || "")}" autocomplete="off" spellcheck="false" maxlength="60" placeholder="${hint}" aria-label="${hint}" translate="no"></label><span class="pend-ref-note" role="status" aria-live="polite"></span>`;
   }
   function receiptCellHtml(r) {
     return receiptThumbHtml(r) + pendingRefHtml(r);
   }
-  function renderPendingRefNote(tr, flags = pendingRowData(tr), error = "") {
+  // error 不传就用这一行钉住的那条（tr.dataset.refError）：审批 / 存草稿被拦的原因要一直挂着，
+  // 不能被下一轮后台刷新冲掉——冲掉时行高一缩一涨，就是演练里看到的「单子在跳」。改了 REF 才清。
+  function renderPendingRefNote(tr, flags = pendingRowData(tr), error) {
+    if (error === undefined) error = tr.dataset.refError || "";
+    else if (error) tr.dataset.refError = error;
+    else delete tr.dataset.refError;
     const notes = [tr.querySelector(".pend-ref-note")];
     if (receiptViewerRow === tr) notes.push(document.querySelector(".receipt-viewer-ref-note"));
     const { html, tone } = refNoteParts(tr, flags, error);
@@ -1786,7 +1850,7 @@
       const cached = pendingRowData(tr);
       if (cached) Object.assign(cached, row);
       syncReceiptViewerRef(tr);
-      renderPendingRefNote(tr, cached || row);
+      renderPendingRefNote(tr, cached || row, ""); // 存成功：之前钉住的报错作废
     }).catch((err) => {
       delete tr.dataset.savedRef;
       renderPendingRefNote(tr, pendingRowData(tr), err.message || "REF 保存失败");
@@ -1796,6 +1860,11 @@
   function updateDepositSlipGate(tr) {
     if (!tr.querySelector(".pend-ref-input")) return;
     const mode = tr.querySelector(".pend-mode")?.value || "bank";
+    if (tr.dataset.txType === "WITHDRAW") {
+      // 提现没有单据闸；REF 选填，只有 REDEP（没有真钱出去）不记。
+      tr.querySelector(".pend-ref")?.toggleAttribute("hidden", mode === "redeposit");
+      return;
+    }
     const blocked = mode === "bank" && !String(tr.dataset.receipt || "").trim();
     const approve = tr.querySelector(".pend-approve");
     if (approve && !tr.classList.contains("pend-row-gone")) {
@@ -1916,6 +1985,7 @@
       if (!rowInput) return;
       rowInput.value = viewerRef.value;
       receiptViewerRow.dataset.dirty = "1";
+      delete receiptViewerRow.dataset.refError; // 改了 REF，之前被拦的原因作废
     });
     viewerRef?.addEventListener("change", () => {
       if (receiptViewerRow?.isConnected) savePendingRef(receiptViewerRow);
@@ -1951,7 +2021,7 @@
     const modeOptions = partial
       ? '<option value="split">拆分调钱</option>'
       : `<option value="bank">本户</option>${cStatusInUse() ? '<option value="help">调钱</option>' : ""}<option value="split">拆分调钱</option><option value="redeposit">REDEP</option>`;
-    return `<tr data-txid="${esc(r.tx_id)}" data-tx-time="${esc(r.tx_time || "")}" data-pending-amount="${esc(remaining)}" data-paid="${esc(paid)}" data-platform="${esc(String(r.platform_status || "").toUpperCase())}" data-receipt="${esc(String(r.attachment_url || "").trim())}" data-saved-ref="${esc(r.slip_ref || "")}">
+    return `<tr data-txid="${esc(r.tx_id)}" data-tx-type="${esc(String(r.tx_type || "").toUpperCase())}" data-tx-time="${esc(r.tx_time || "")}" data-pending-amount="${esc(remaining)}" data-paid="${esc(paid)}" data-platform="${esc(String(r.platform_status || "").toUpperCase())}" data-receipt="${esc(String(r.attachment_url || "").trim())}" data-saved-ref="${esc(r.slip_ref || "")}">
       <td><span translate="no">${esc(r.tx_type)}</span>${platformBadgeHtml(r.platform_status)}</td>
       <td><div class="pend-datetime"><label class="pend-date" title="调整入账日期（平台日期 ${esc(dateFromSql(r.tx_time, pendDate))}）"><span class="pend-date-label" aria-hidden="true">${esc(compactDateLabel(pendDate))}</span><input class="pend-date-input" type="date" value="${esc(pendDate)}"${pendMinDate ? ` min="${esc(pendMinDate)}"` : ""} max="${esc(todaySydney())}" aria-label="入账日期，平台原始日期 ${esc(dateFromSql(r.tx_time, pendDate))}"></label><input class="pend-time" type="time" step="60" value="${esc(pendTime)}" title="${esc(r.tx_time || "")}" aria-label="入账时间"></div></td>
       <td class="mono" translate="no">${esc(r.tx_id)}</td>
@@ -1976,7 +2046,7 @@
              <button type="button" class="btn btn-outline btn-xs pend-split-add">+ 添加协助方</button>
              <p class="pend-split-error" role="alert" aria-live="polite"></p>
            </div>`
-        : `<select class="pend-bank pend-bank-deposit">${depositBankOptionsHtml()}</select>`}</td>
+        : `<select class="pend-bank pend-bank-deposit">${depositBankOptionsHtml(r)}</select>`}</td>
       <td><input class="pend-remark" placeholder="REMARK"></td>
       <td class="pend-actions">
         <button type="button" class="btn btn-success btn-xs pend-approve">审批</button>
@@ -1998,7 +2068,8 @@
     refInput?.addEventListener("change", () => savePendingRef(tr));
     refInput?.addEventListener("input", () => {
       syncReceiptViewerRef(tr);
-      renderPendingRefNote(tr); // 改了 OCR 填的值，「自动识别」就不再挂着
+      // 改了 OCR 填的值，「自动识别」就不再挂着；改了 REF，之前被拦的原因也作废。
+      renderPendingRefNote(tr, pendingRowData(tr), "");
     });
     // 换了收款户口：重新比 OCR 读出的收款账号。
     tr.querySelector("select.pend-bank-deposit")?.addEventListener("change", () => renderPendingRefNote(tr));
@@ -2051,6 +2122,8 @@
           addPendingSelfRow(tr);
         }
         updatePendingSplitState(tr);
+        // 拆分只有提现有：REF 框跟着模式显示（从 REDEP 切过来时要重新露出来）。
+        tr.querySelector(".pend-ref")?.toggleAttribute("hidden", false);
       } else {
         const approve = tr.querySelector(".pend-approve");
         if (approve) approve.disabled = false;
@@ -2185,6 +2258,9 @@
           loadReceiptThumb(row);
           updateDepositSlipGate(row);
         }
+        // OCR 读出了收款账号：没动过的充值行跟着预选（规则见 depositBankOptionsHtml）。要在画提示之前，
+        // 「收款户不符 / 与单据一致」看的是换完之后选中的户。
+        refreshDepositBankSelect(row);
         // 单据 REF：OCR 后台填了建议值 / 别的标签页改过，员工没动过 REF 框（值还是上次存下的）就跟着换——
         // 行里别的格动过（data-dirty）不算，那和 REF 无关。提示每轮按服务端重画。
         const refInput = row.querySelector(".pend-ref-input");
@@ -2217,6 +2293,7 @@
     return api("/api/banks/pending-tx", { bg: true }).then((tx) => {
       if (request !== pendingLoadRequest) return;
       const txRows = tx.rows || [];
+      slipOcrRunning = Boolean(tx.ocr_running);
       intakeCounts = [txRows.length];
       intakeLoadedAt = Date.now();
       setPendingTabCounts(txRows.length);
@@ -2342,6 +2419,8 @@
       entry_time: form.entryTime,
       name: String(form.name || "").trim(),
       remark: String(form.remark || "").trim(),
+      // REF 选填、不查重；规范化（大写、去空格 / 连字符）在服务端 lib/slipRef.js。
+      slip_ref: String(form.slipRef || "").trim(),
     };
     if (internal) body.to_bank_account_id = Number(form.toBankId || 0) || null;
     return body;
@@ -2474,6 +2553,7 @@
     setVal("trf-amount", "");
     setVal("trf-name", "");
     setVal("trf-remark", "");
+    setVal("trf-ref", "");
     setVal("trf-cstatus", "");
     const toSel = document.getElementById("trf-to-bank");
     if (toSel) toSel.innerHTML = "";
@@ -2569,6 +2649,13 @@
       return;
     }
     sheetDate = todaySydney();
+    // 交易记录页认 ?date=（实时交易页 REF 列带过来的入账日期），格式不对就仍是今天。
+    if (IS_RECORDS) {
+      try {
+        const d = new URLSearchParams(location.search).get("date") || "";
+        if (/^\d{4}-\d{2}-\d{2}$/.test(d)) sheetDate = d;
+      } catch (_) {}
+    }
     const dateEl = document.getElementById("sheet-date");
     if (dateEl) dateEl.value = sheetDate;
     // 交易页的 KPI 永远是全部渠道；只有交易记录页认 ?bank=（支付渠道页 / 交易页点渠道行带过来）
@@ -2852,21 +2939,24 @@
         return;
       }
       // 驳回（PAPUA 接单区只有审批 / 驳回，2026-11-23）：盘方还没处理的单先在盘方驳回，再记本地。
-      // 原因会写进盘方那张单的备注（前 100 字）。驳回不能撤回，所以没有「已跳过」那种恢复。
+      // 驳回不能撤回，所以没有「已跳过」那种恢复。2026-11-27 用户要求只弹确认 / 取消、不填原因
+      // （盘方备注只写「NXC Report 操作人」）；服务端仍接受 reason，以后要加回来不用改接口。
       const rejectBtn = e.target.closest(".pend-reject");
       if (rejectBtn) {
         if (rejectBtn.disabled) return;
-        requestOperationReason({
+        // 全站确认框（app.js 的 showConfirmDialog）：一句话 + 取消 / 确认，手机上不铺满屏，默认焦点在「取消」。
+        window.showConfirmDialog({
           title: "驳回平台单",
-          description: "驳回后盘方这张单同步驳回，这笔钱不会入账，驳回后不能撤回。原因会写进盘方的备注。",
+          message: "驳回后盘方这张单同步驳回，这笔钱不会入账，驳回后不能撤回。",
           target: `平台交易 ${txId}`,
           confirmLabel: "确认驳回",
-        }).then((reason) => {
-          if (!reason) return null;
+          tone: "danger",
+        }).then((ok) => {
+          if (!ok) return null;
           rejectBtn.disabled = true;
           return api(`/api/banks/pending-tx/${encodeURIComponent(txId)}/reject`, {
             method: "POST",
-            body: JSON.stringify({ reason }),
+            body: JSON.stringify({}),
           }).then((result) => {
             // 先拿掉这一行：它是员工自己动过的（脏行），不拿掉会被刷新当成「已被他人处理」。
             tr.remove();
@@ -2933,14 +3023,58 @@
       }
       // 充值进银行必须有 REF（服务端才是闸，这里只是早点提示）。
       const refInput = tr.querySelector(".pend-ref-input");
-      if (refInput && mode === "bank") {
+      if (refInput && tr.dataset.txType === "WITHDRAW") {
+        // 提现的回执 REF 选填、不查重；REDEP 没有真钱出去，不带。
+        if (mode !== "redeposit") body.slip_ref = refInput.value;
+      } else if (refInput && mode === "bank") {
         if (!refInput.value.trim()) {
           showToast("请填写单据上的 REF", { tone: "error" });
           refInput.focus();
           return;
         }
+        // 这个 REF 已经入账过（服务端列表带的 slip_ref_used_tx，按存下的草稿算）：服务端一定 409，
+        // 直接在这里拦，别先弹「单据对不上」确认、按了「仍然审批」才被拒（真盘方演练踩到）。
+        const flags = pendingRowData(tr);
+        const typed = refInput.value.toUpperCase().replace(/[\s\-/]+/g, "");
+        if (flags?.slip_ref_used_tx && typed === String(flags.slip_ref || "")) {
+          // 入账过的单号已在 REF 下面的红标里（「REF 已入账过 xxx」），提示语不插变量，免得漏翻。
+          showToast("这张单据的 REF 已经入账过，同一张单据不能入账两次", { tone: "error" });
+          refInput.focus();
+          return;
+        }
         body.slip_ref = refInput.value;
       }
+      // 充值进银行时单据 OCR 读出的金额 / 收款账号对不上：先确认再审批（2026-11-27）。不硬拦——OCR 也会读错；
+      // 员工写的原因（选填）随审批进操作历史（pending.approved 的 reason）。
+      const mismatch = tr.dataset.txType === "DEPOSIT" && mode === "bank" ? slipMismatches(tr, pendingRowData(tr)) : {};
+      if (mismatch.amount || mismatch.account) {
+        const flags = pendingRowData(tr) || {};
+        const lines = [];
+        // 明细行在 translate="no" 里，只放「单据值 ≠ 这一行的值」，用表头同款的 AMT / BANK 当标签。
+        if (mismatch.amount) lines.push(`AMT  PGK${flags.ocr_amount} ≠ ${fmt(flags.amount)}`);
+        if (mismatch.account) {
+          const bank = bankRows.find((b) => String(b.id) === tr.querySelector("select.pend-bank-deposit")?.value);
+          lines.push(`BANK  BSP ${flags.ocr_account} ≠ ${bank ? tabLabel(bank) : "—"}`);
+        }
+        approveBtn.disabled = true; // 弹窗开着时别再点出第二个
+        requestOperationReason({
+          title: "单据与这张单对不上",
+          description: "自动识别的单据内容和这张单不一致。请先对照单据大图确认；确认无误再审批。",
+          target: `平台交易 ${txId}`,
+          detail: lines.join("\n"),
+          confirmLabel: "仍然审批",
+          reasonOptional: true,
+        }).then((reason) => {
+          approveBtn.disabled = false;
+          if (reason === null) return;
+          if (reason) body.reason = reason;
+          submitPendingApproval(tr, txId, mode, body, approveBtn, refInput);
+        });
+        return;
+      }
+      submitPendingApproval(tr, txId, mode, body, approveBtn, refInput);
+    });
+    function submitPendingApproval(tr, txId, mode, body, approveBtn, refInput) {
       // 接单区常驻页面，连点两下的机会比弹窗多：请求在途时锁住这一行的审批按钮。
       approveBtn.disabled = true;
       api(`/api/banks/pending-tx/${encodeURIComponent(txId)}/approve`, {
@@ -2962,7 +3096,7 @@
         if (refInput && /REF|单据/.test(err.message || "")) renderPendingRefNote(tr, pendingRowData(tr), err.message);
         showToast(err.message || "审批失败", { tone: "error" });
       });
-    });
+    }
     document.getElementById("sheet-transfer-btn")?.addEventListener("click", () => openTransferModal());
     document.getElementById("trf-cancel")?.addEventListener("click", () => {
       document.getElementById("transfer-modal").classList.remove("show");
@@ -2991,6 +3125,7 @@
         entryTime: entryDateTime(g("trf-time")?.value || nowTime()),
         name: g("trf-name")?.value || "",
         remark: g("trf-remark")?.value || "",
+        slipRef: g("trf-ref")?.value || "",
       });
       if ("to_bank_account_id" in body && (!body.bank_account_id || !body.to_bank_account_id)) {
         if (err) err.textContent = body.bank_account_id ? "请选择收款户口（到）" : "请选择转出户口（从）";

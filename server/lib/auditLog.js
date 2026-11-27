@@ -332,6 +332,17 @@ function requireReason(body) {
   return reason;
 }
 
+// 原因选填的操作（接单区驳回，2026-11-27 用户要求只弹确认、不填原因）：可以空，但仍不许超长。
+function optionalReason(body) {
+  const reason = String(body?.reason || "").trim();
+  if (reason.length > 500) {
+    const error = new Error("操作原因不能超过 500 个字符");
+    error.status = 400;
+    throw error;
+  }
+  return reason;
+}
+
 function ledgerRefs(row) {
   if (!row) return [];
   return normalizeRefs([
@@ -471,6 +482,7 @@ module.exports = {
   pickFields,
   diffFields,
   requireReason,
+  optionalReason,
   ledgerRefs,
   pendingRefs,
   eventRow,

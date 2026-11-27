@@ -27,8 +27,13 @@ test("bank trf：带「从」「到」，C STATUS 清空", () => {
   assert.deepEqual(body, {
     direction: "out", status: "bank trf", c_status: "", amount: "500",
     bank_account_id: 3, to_bank_account_id: 7,
-    entry_time: "2026-11-12 10:00:00", name: "Amy", remark: "挪钱",
+    entry_time: "2026-11-12 10:00:00", name: "Amy", remark: "挪钱", slip_ref: "",
   });
+});
+
+test("REF 选填：去掉首尾空格原样发，规范化在服务端", () => {
+  assert.equal(loadBuildTransferBody()(out, form({ slipRef: " ft-0001 " })).slip_ref, "ft-0001");
+  assert.equal(loadBuildTransferBody()(out, form({ status: "cash out" })).slip_ref, "");
 });
 
 test("其它 STATUS：不带「到」，照旧带 C STATUS", () => {

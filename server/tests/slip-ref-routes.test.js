@@ -138,3 +138,46 @@ test("删除带 REF 的流水再恢复：REF 跟着回来；中间同一张单�
   assert.equal(r.status, 409);
   assert.equal(r.body.code, "SLIP_REF_DUPLICATE");
 });
+
+test("提现单：接单区存 REF 草稿、审批时带上写进流水；不填也能审批", async () => {
+  const addWithdraw = (txId) => db().prepare(
+    `INSERT INTO bank_tx_pending (company_id, tx_id, tx_type, amount, username, name, tx_time, state, platform_status)
+     VALUES ('alpha', ?, 'WITHDRAW', 50, 'cust', 'Customer', '2026-11-23 10:00:00', 'pending', 'COMPLETED')`
+  ).run(txId);
+  // 先给户口一点余额，免得提现把它扣成负数触发别的校验。
+  db().prepare(
+    "INSERT INTO bank_ledger (bank_account_id, company_id, entry_time, status, amount_in) VALUES (?, 'alpha', '2026-11-23 09:00:00', 'cash in', 500)"
+  ).run(bankId);
+  addWithdraw("W-1");
+  let r = await call("PUT", "/pending-tx/W-1/slip-ref", { slip_ref: "bsp 0099-1234" });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(r.body.row.slip_ref, "BSP00991234");
+  r = await approve("W-1");
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(ledgerOf("W-1").slip_ref, "BSP00991234");
+
+  addWithdraw("W-2");
+  r = await approve("W-2");
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(ledgerOf("W-2").slip_ref, "");
+});
+
+test("调钱弹窗与手录流水接口：REF 选填写进流水", async () => {
+  let r = await call("POST", "/ledger/transfer", {
+    direction: "out", status: "cash out", amount: 20, bank_account_id: bankId,
+    entry_time: "2026-11-23 11:00:00", slip_ref: "trf-777",
+  });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(db().prepare("SELECT slip_ref FROM bank_ledger WHERE id = ?").get(r.body.ledger.id).slip_ref, "TRF777");
+
+  r = await call("POST", "/ledger", {
+    bank_account_id: bankId, entry_time: "2026-11-23 12:00:00", status: "cash in", amount_in: 5, slip_ref: "man-001",
+  });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(r.body.row.slip_ref, "MAN001");
+
+  r = await call("POST", "/ledger", {
+    bank_account_id: bankId, entry_time: "2026-11-23 12:00:00", status: "cash in", amount_in: 5, slip_ref: "1#2",
+  });
+  assert.equal(r.status, 400);
+});

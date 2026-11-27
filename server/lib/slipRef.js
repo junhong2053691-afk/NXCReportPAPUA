@@ -3,7 +3,8 @@
 // 充值单据（BSP 短信截图）上的 Ref No。接单区员工填进 bank_tx_pending.slip_ref（草稿），
 // 审批进银行时规范化、查重后写进 bank_ledger.slip_ref。规则只在这一份：
 //   - 规范化：转大写，去掉空格、连字符、斜杠；之后只许字母数字、4～40 位；
-//   - 充值审批进银行（MODE = 本户）必须有单据图、必须有 REF；REDEP 与提现不管；
+//   - 充值审批进银行（MODE = 本户）必须有单据图、必须有 REF；REDEP 不要；
+//   - 提现、调钱弹窗的 REF 选填、不查重（optionalSlipRef）；
 //   - 查重：同公司账上的 deposit 流水（不是同一张平台单）用过 → 409。删掉的流水在回收站，不算。
 // 这里只读写库，不发网络请求；调用方可在 runAtomic 里外调用。
 
@@ -24,6 +25,18 @@ function slipRefProblem(ref) {
   if (value.length > 40) return "REF 最多 40 位";
   if (!SLIP_REF_RE.test(value)) return "REF 只能是字母和数字";
   return "";
+}
+
+/**
+ * 选填 REF（提现、调钱弹窗等，2026-11-23 用户定：选填、不查重）。
+ * 返回规范化值；没填返回空串；格式不对 400。
+ */
+function optionalSlipRef(raw) {
+  const ref = normalizeSlipRef(raw);
+  if (!ref) return "";
+  const problem = slipRefProblem(ref);
+  if (problem) throw httpError(400, problem, { code: "SLIP_REF_INVALID" });
+  return ref;
 }
 
 function hasSlip(pending) {
@@ -95,12 +108,10 @@ function savePendingSlipRef(db, companyId, txId, raw, source = "manual") {
     .get(companyId, String(txId || ""));
   if (!row) throw httpError(404, "找不到这张单");
   if (row.state !== "pending") throw httpError(409, "这张单已经处理过了");
-  if (String(row.tx_type || "").toUpperCase() !== "DEPOSIT") throw httpError(400, "只有充值单要填 REF");
-  const ref = normalizeSlipRef(raw);
-  if (ref) {
-    const problem = slipRefProblem(ref);
-    if (problem) throw httpError(400, problem, { code: "SLIP_REF_INVALID" });
-  }
+  // 充值与提现都能存草稿（提现选填、不查重；查重提示只给充值算，见 withPendingSlipRefFlags）。
+  const type = String(row.tx_type || "").toUpperCase();
+  if (type !== "DEPOSIT" && type !== "WITHDRAW") throw httpError(400, "只有充值 / 提现单能填 REF");
+  const ref = optionalSlipRef(raw);
   db.prepare("UPDATE bank_tx_pending SET slip_ref = ?, slip_ref_source = ? WHERE id = ?").run(
     ref,
     ref ? source : "",
@@ -176,6 +187,7 @@ function restoreSlipRefConflict(db, deleted) {
 module.exports = {
   normalizeSlipRef,
   slipRefProblem,
+  optionalSlipRef,
   findSlipRefConflict,
   conflictMessage,
   requiredSlipRefForApproval,

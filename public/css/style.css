@@ -4205,7 +4205,7 @@ body[data-user-role="admin"] .bkv2 .sheet-table .col-act { width: 100px; }
 .reason-modal { max-width: 500px; }
 .reason-target { margin: 10px 0 14px; padding: 9px 10px; border-left: 3px solid var(--orange); border-radius: var(--radius-xs); background: var(--orange-soft); color: var(--text-soft); font-size: var(--text-xs); }
 /* 确认框里「动的是哪一个」：户名 / 金额 / TRANS ID，要比标题行醒目（见 operation-target.js）。 */
-.reason-target-detail { margin-top: 4px; color: var(--text); font-weight: var(--weight-bold); overflow-wrap: anywhere; }
+.reason-target-detail { margin-top: 4px; color: var(--text); font-weight: var(--weight-bold); overflow-wrap: anywhere; white-space: pre-line; }
 .app-dialog-target { margin: -6px 0 16px; color: var(--text); font-weight: var(--weight-bold); overflow-wrap: anywhere; }
 .app-dialog-target[hidden] { display: none; }
 .reason-modal textarea { width: 100%; min-height: 110px; resize: vertical; }
@@ -5541,10 +5541,12 @@ button.pend-receipt:focus-visible { outline: 2px solid var(--primary); outline-o
 }
 .pend-ref-input.is-invalid,
 .receipt-viewer-ref-input.is-invalid { border-color: var(--red); }
-.pend-ref-note { display: flex; flex-wrap: wrap; gap: 3px 6px; color: var(--text-soft); font-size: var(--text-2xs); line-height: 1.3; overflow-wrap: anywhere; }
+/* white-space: normal —— 接单区的 td 继承了 nowrap，不改的话长提示（审批被拦的报错、单据账号）不换行，
+   冲出单据格压到右边的日期 / 时间 / MODE 上（2026-11-27 真盘方演练截图）。 */
+.pend-ref-note { display: flex; flex-wrap: wrap; gap: 3px 6px; min-width: 0; color: var(--text-soft); font-size: var(--text-2xs); line-height: 1.3; white-space: normal; overflow-wrap: anywhere; }
 .pend-ref-note:empty { display: none; }
 /* 一条提示一个小标：自动识别（蓝）/ 请核对、同 REF（橙）/ 已入账过、金额 / 收款户不符（红）。 */
-.pend-ref-chip { display: inline; font-weight: var(--weight-bold); }
+.pend-ref-chip { display: inline; min-width: 0; max-width: 100%; font-weight: var(--weight-bold); }
 .pend-ref-chip b { font-weight: var(--weight-black); }
 .pend-ref-chip[data-tone="info"] { color: var(--primary); }
 .pend-ref-chip[data-tone="warn"] { color: var(--orange); }

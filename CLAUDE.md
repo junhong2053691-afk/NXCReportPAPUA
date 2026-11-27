@@ -56,8 +56,9 @@
 >   - 回写用 `platform.js` 的 `apiCallOnce`（只打一次、不自动重试、结果分 denied / rejected / unknown），
 >     **不能用 `apiCall`**：它对非 SUCCESS 退避重试 4 次。网络请求一律在 `runAtomic` 之外。
 >   - **接单区只有「审批 / 驳回」（2026-11-23 用户要求，取代跳过 / 已跳过）**：「已跳过」页签与跳过按钮都去掉了
->     （`/skip` `/restore` `/skipped` 接口还在，页面不再调用）。驳回 = `POST /pending-tx/:txId/reject`，原因必填、
->     写进盘方备注（前 100 字）；顺序同审批「`prepareReject` 预检 → `rejectOnPlatform` 调 `/transactions/update`
+>     （`/skip` `/restore` `/skipped` 接口还在，页面不再调用）。驳回 = `POST /pending-tx/:txId/reject`，
+>     **原因选填（2026-11-27 用户要求：页面只弹 `showConfirmDialog` 确认 / 取消，不填原因）**——带了就写进审计和盘方备注
+>     （前 100 字），不带时备注只有「NXC Report 操作人」（`auditLog.optionalReason`）；顺序同审批「`prepareReject` 预检 → `rejectOnPlatform` 调 `/transactions/update`
 >     status=REJECTED → `rejectPendingTx` 记本地 `state='rejected'`」，盘方确认前本地不动；盘方回错就按单号查
 >     （已驳回 / 取消照样记本地、已完成 409、仍未处理 502）。直连关着、或盘方本就已完成 / 驳回的单只记本地；
 >     直连关着时驳回的单若之后在盘方被审成完成，`reopenPlatformCompletedPending` 照样放回待处理。付过钱的提现不能驳回。
@@ -73,7 +74,9 @@
 >   测试 `pending-receipt.test.js`。
 > - **单据 REF（2026-11-23 用户要求，`lib/slipRef.js`，规矩见 `CONTEXT.md`「单据 REF」）**：充值审批进银行（MODE 本户）
 >   必须有单据图（否则 409 `SLIP_REQUIRED`）、必须填 REF；REF 规范化（大写、去空格 / `-` / `/`，4～40 位字母数字）后
->   同公司 deposit 查重（409 `SLIP_REF_DUPLICATE`）。REDEP 与提现不管。草稿存 `bank_tx_pending.slip_ref`
+>   同公司 deposit 查重（409 `SLIP_REF_DUPLICATE`）。REDEP 不管。**提现单、调钱弹窗的 REF 选填、不查重**
+>   （`slipRef.optionalSlipRef`）；实时交易页末尾只读 REF 列（`lib/transactionRefs.js`），点了去交易记录页
+>   （`?date=&q=`）或接单区改。测试 `transactions-ref.test.js`。草稿存 `bank_tx_pending.slip_ref`
 >   （`PUT /pending-tx/:txId/slip-ref`），入账写 `bank_ledger.slip_ref`；交易记录页 REF 列在 GRID_FIELDS **最后**
 >   （手机卡片 CSS 按 nth-child 定位前 13 格）。`insertLedger` / `archiveDeletedLedger` 只在有 REF 时才写这一列，
 >   老测试夹具没有它也能跑。测试 `slip-ref.test.js`、`slip-ref-routes.test.js`。
@@ -82,6 +85,15 @@
 >   抓字段规则在 `lib/slipOcr.js`（只认 16 位 REF）。模型首次使用从 jsdelivr 下到 state 目录（`*.traineddata` 已 gitignore），
 >   **生产机要能连外网一次**，或预先把 `eng.traineddata` 放进 state 目录。`config.json` 的 `"slipOcr": false` 可关。
 >   原型与识别率实验在分支 `prototype/slip-ocr`。测试 `slip-ocr.test.js`。
+>   **用上 OCR 结果（2026-11-27）**：读出的收款账号恰好对上一个运营中渠道就预选 BANK（优先于「只勾 1 户」，
+>   `depositBankOptionsHtml(r)` + `ledger-bank-pick.js` 的 `bankForSlipAccount`）；金额 / 收款户不符时审批先弹确认
+>   （复用原因弹窗，`reasonOptional`，填了进审计）；还没识别完挂「单据识别中…」（`GET /pending-tx` 带 `ocr_running`）。
+>   下拉刷新按 `select.dataset.optionsHtml` 比，**别改回比 `innerHTML`**（浏览器把 `selected` 序列化成 `selected=""`，
+>   永远不等，每轮白写）。规矩见 `CONTEXT.md`「单据 REF」，测试 `live-receiving.test.js`、`pending-bank-select.test.js`。
+>   **REF 提示条（2026-11-27 真盘方演练修）**：被拦的原因钉在 `tr.dataset.refError`，后台刷新（`renderPendingRefNote(row, r)`
+>   不传 error）沿用，改 REF / 存草稿成功才清——以前下一轮刷新就冲掉，行高一缩一涨像「鬼畜」；和「REF 已入账过」同一件事时只留一条；
+>   `.pend-ref-note` 必须 `white-space: normal`（td 继承了 nowrap，长提示会压到日期 / 时间格上）；REF 已入账过的单点审批在前端直接拦，
+>   排在「单据对不上」确认之前。测试 `pending-ref-note.test.js`。
 > - **C STATUS 按选项自动收起（2026-11-23 用户要求：PAPUA 很少用）**：公司在 `bank_c_status_options` 里一个选项都没有
 >   （且当天没有 C STATUS 报表行 / 对平告警 / 流水）就收起来，规则只有 `bank-common.js` 的 `BC.usesCStatus` 一份；
 >   在支付设置里加一个选项就自动回来。只管显示，**后端口径、对平、月报、Telegram 都不动**。页面在 `body` 上切

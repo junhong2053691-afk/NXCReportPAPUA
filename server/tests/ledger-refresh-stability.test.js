@@ -73,25 +73,39 @@ test("选中的 STATUS 已不在列表里时回 ALL", () => {
   assert.equal(sel.value, "");
 });
 
-test("refreshDepositBankSelects 不碰正在操作的下拉，选项没变也不写", () => {
-  const mk = (html) => {
+test("refreshDepositBankSelect 不碰正在操作的下拉 / 动过的行 / 已展开的，选项没变也不写", () => {
+  const mk = (html, dataset = {}) => {
     let h = html;
-    const s = { writes: 0 };
+    const s = { writes: 0, dataset };
     Object.defineProperty(s, "innerHTML", { get: () => h, set: (v) => { h = v; s.writes += 1; } });
     return s;
   };
+  // 行桩：expanded = 下拉已展开成完整列表（选择器 :not([data-expanded]) 查不到它）
+  const row = (sel, { dirty = false, expanded = false } = {}) => ({
+    dataset: dirty ? { dirty: "1" } : {},
+    querySelector: () => (expanded ? null : sel),
+  });
   const focused = mk("<option>old</option>");
   const idle = mk("<option>old</option>");
-  const same = mk("<option>new</option>");
-  const document = {
-    activeElement: focused,
-    querySelectorAll: () => [focused, idle, same],
-  };
-  const fn = new Function("document", "depositBankOptionsHtml",
-    `${extract("refreshDepositBankSelects")}; return refreshDepositBankSelects;`)(document, () => "<option>new</option>");
-  fn();
+  const same = mk("<option>new</option>", { optionsHtml: "<option>new</option>" });
+  const dirty = mk("<option>old</option>");
+  const expanded = mk("<option>old</option>");
+  const document = { activeElement: focused };
+  const fn = new Function("document", "depositBankOptionsHtml", "pendingRowData",
+    `${extract("refreshDepositBankSelect")}; return refreshDepositBankSelect;`)(document, () => "<option>new</option>", () => null);
+  fn(row(focused));
+  fn(row(idle));
+  fn(row(same));
+  fn(row(dirty, { dirty: true }));
+  fn(row(expanded, { expanded: true }));
+  fn(null);
   assert.equal(focused.writes, 0, "聚焦中的下拉不能被换掉");
   assert.equal(idle.writes, 1);
   assert.equal(idle.innerHTML, "<option>new</option>");
-  assert.equal(same.writes, 0, "选项一样不重写");
+  assert.equal(same.writes, 0, "选项一样不重写（按上次写入的 html 比，不按浏览器序列化的 innerHTML）");
+  assert.equal(dirty.writes, 0, "员工动过的行不碰");
+  assert.equal(expanded.writes, 0, "已展开完整列表的不碰");
+  // 再刷一次：刚写过的不重写
+  fn(row(idle));
+  assert.equal(idle.writes, 1);
 });

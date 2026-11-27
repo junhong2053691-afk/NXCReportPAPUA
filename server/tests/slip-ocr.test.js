@@ -198,4 +198,35 @@ test("接单区列表带上 OCR 结果", async () => {
   assert.equal(r.ocr_amount, "300.00");
   assert.equal(r.ocr_account, "0001393052");
   assert.equal(r.slip_ref_source, "ocr");
+  // 「识别中」要比对的那张图的地址也得带出来（p.*）
+  assert.equal(r.ocr_attachment_url, r.attachment_url);
+});
+
+test("「识别中」开关：队列没启动时 ocr_running 为 false，GET /pending-tx 带着它", () => {
+  const { isSlipOcrRunning } = require("../services/slipOcr");
+  assert.equal(isSlipOcrRunning(), false, "测试里没启动队列");
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const routes = fs.readFileSync(path.join(__dirname, "../routes/banks.js"), "utf8");
+  assert.match(routes, /res\.json\(\{ rows, count: rows\.length, ocr_running: isSlipOcrRunning\(\) \}\)/);
+  const page = fs.readFileSync(path.join(__dirname, "../../public/js/bank-ledger.js"), "utf8");
+  assert.match(page, /slipOcrRunning = Boolean\(tx\.ocr_running\)/);
+  assert.match(page, /if \(!slipOcrRunning \|\| !flags \|\| flags\.tx_type !== "DEPOSIT"\) return false;/, "队列不在跑就不挂「识别中」");
+});
+
+test("审批前二次确认：充值本户、单据金额 / 收款户对不上时先弹确认，原因选填、随审批进审计", () => {
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const page = fs.readFileSync(path.join(__dirname, "../../public/js/bank-ledger.js"), "utf8");
+  const start = page.indexOf("const mismatch = tr.dataset.txType === \"DEPOSIT\"");
+  assert.ok(start > 0, "审批点击里要有对不上的判断");
+  const block = page.slice(start, page.indexOf("function submitPendingApproval(", start));
+  assert.match(block, /mode === "bank" \? slipMismatches\(tr, pendingRowData\(tr\)\)/, "只管充值进银行");
+  assert.match(block, /if \(mismatch\.amount \|\| mismatch\.account\)/);
+  assert.match(block, /reasonOptional: true/);
+  assert.match(block, /if \(reason === null\) return;/, "取消就不审批");
+  assert.match(block, /if \(reason\) body\.reason = reason;/);
+  // 服务端把 body.reason 写进 pending.approved 审计
+  const apply = fs.readFileSync(path.join(__dirname, "../lib/bankApply.js"), "utf8");
+  assert.match(apply, /action: "pending\.approved",[\s\S]{0,200}reason: String\(body\.reason \|\| ""\)\.trim\(\)/);
 });

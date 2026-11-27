@@ -60,6 +60,34 @@ function channelDisplay(row) {
   return labels[code] || code;
 }
 
+// REF 列（server/lib/transactionRefs.js）：这一页只读，改 REF 去交易记录页（已入账）或接单区（还没审批）。
+// 整表每 10 秒重画，所以这里不放输入框。
+function refCellHtml(row) {
+  const txId = String(row.id || "");
+  if (row.slip_ref) {
+    const params = new URLSearchParams({ q: txId });
+    if (/^\d{4}-\d{2}-\d{2}$/.test(row.slip_ref_date || "")) params.set("date", row.slip_ref_date);
+    return (
+      '<a class="tx-ref-link mono" translate="no" href="/bank-transactions.html?' +
+      params.toString() +
+      '" title="去交易记录查看 / 修改">' +
+      escHtml(row.slip_ref) +
+      "</a>"
+    );
+  }
+  if (row.pending_open && row.pending_ref) {
+    return (
+      '<a class="tx-ref-link" href="/bank-ledger.html" title="还没审批：去接单区修改"><span class="mono" translate="no">' +
+      escHtml(row.pending_ref) +
+      '</span> <span class="badge badge-orange">草稿</span></a>'
+    );
+  }
+  if (row.pending_open && (row.type === "DEPOSIT" || row.type === "WITHDRAW")) {
+    return '<a class="tx-ref-link" href="/bank-ledger.html" title="还没审批：去接单区填写">去填</a>';
+  }
+  return "-";
+}
+
 function renderDepositPanels(data, date) {
   const panel = document.getElementById("dep-channels");
   if (!panel) return;
@@ -173,7 +201,7 @@ async function loadTransactions(options) {
 
   const tbody = document.getElementById("rows");
   if (!data.rows.length) {
-    renderTableState(tbody, 10, "\u6682\u65e0\u7b26\u5408\u6761\u4ef6\u7684\u4ea4\u6613");
+    renderTableState(tbody, 11, "\u6682\u65e0\u7b26\u5408\u6761\u4ef6\u7684\u4ea4\u6613");
     renderPager(data.total, data.page, data.limit);
     if (scrollTop) scrollListToTop();
     return;
@@ -205,6 +233,8 @@ async function loadTransactions(options) {
         '</span><a class="tx-audit-link admin-audit-link" href="/audit-history.html?tx_id=' +
         encodeURIComponent(r.id || "") +
         '" aria-label="查看这笔交易的操作历史"><i data-lucide="history"></i>历史</a></div>' +
+        "</td><td>" +
+        refCellHtml(r) +
         "</td></tr>"
       );
     })
@@ -216,7 +246,7 @@ async function loadTransactions(options) {
   } catch (e) {
     if (e && e.cancelled) return;
     if (txLoadGate.isCurrent(requestToken)) {
-      renderTableState("rows", 10, "\u4ea4\u6613\u52a0\u8f7d\u5931\u8d25\uff1a" + (e.message || "\u8bf7\u91cd\u8bd5"), "error");
+      renderTableState("rows", 11,"\u4ea4\u6613\u52a0\u8f7d\u5931\u8d25\uff1a" + (e.message || "\u8bf7\u91cd\u8bd5"), "error");
     }
   } finally {
     if (txLoadGate.isCurrent(requestToken)) setListLoading(wrap, false);

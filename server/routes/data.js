@@ -24,6 +24,7 @@ const {
   depositLeaderboardQuery,
 } = require("../lib/customerSegments");
 const { computeTodayLeaderboard } = require("../lib/todayLeaderboard");
+const { attachTransactionRefs } = require("../lib/transactionRefs");
 const {
   SORTS: REFERRER_SORTS,
   normalizeDateRange,
@@ -135,7 +136,8 @@ router.get("/transactions", (req, res) => {
   const offset = (pageNum - 1) * pageSize;
   params.push(pageSize, offset);
 
-  const rows = db.prepare(sql).all(...params);
+  // REF 列：从接单区草稿 / 入账流水按单号补上，不改 transactions（lib/transactionRefs.js）。
+  const rows = attachTransactionRefs(db, cid, db.prepare(sql).all(...params));
   const payload = { total, page: pageNum, limit: pageSize, rows, companyId: cid };
   if (date && (!type || type === "DEPOSIT" || type === "REDEPOSIT")) {
     payload.depositChannels = computeDepositChannels(db, date, cid);

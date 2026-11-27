@@ -72,11 +72,33 @@ function bankSelectOptionsHtml(banks, labelOf, selected) {
   ).join("");
 }
 
+// 单据 OCR 读出的收款账号（「to BSP 0001393052」）和渠道的 account_number 是不是同一个户口。
+// 只比数字、去掉前导 0（单据上补零、渠道资料里可能没补）；少于 SLIP_ACCOUNT_MIN_DIGITS 位不认——
+// OCR 读出半截号码时宁可不认，也别碰巧对上一个短号。
+const SLIP_ACCOUNT_MIN_DIGITS = 5;
+function slipAccountKey(v) {
+  const key = String(v == null ? "" : v).replace(/\D/g, "").replace(/^0+/, "");
+  return key.length >= SLIP_ACCOUNT_MIN_DIGITS ? key : "";
+}
+function sameSlipAccount(a, b) {
+  const x = slipAccountKey(a);
+  return Boolean(x) && x === slipAccountKey(b);
+}
+// 充值单按单据收款账号预选 BANK（CONTEXT.md「单据 REF」→ 收款户预选）：banks 只传运营中的户。
+// 恰好一个户对得上才返回它；对不上或对上多个（资料重复）都返回 null，交给员工自己选。
+function bankForSlipAccount(banks, account) {
+  if (!slipAccountKey(account)) return null;
+  const hits = (Array.isArray(banks) ? banks : []).filter((b) => sameSlipAccount(b?.account_number, account));
+  return hits.length === 1 ? hits[0] : null;
+}
+
 if (typeof window !== "undefined") {
   window.resolveRowBank = resolveRowBank;
   window.matchBankByLabel = matchBankByLabel;
   window.bankSelectOptionsHtml = bankSelectOptionsHtml;
+  window.sameSlipAccount = sameSlipAccount;
+  window.bankForSlipAccount = bankForSlipAccount;
 }
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { resolveRowBank, matchBankByLabel, bankSelectOptionsHtml };
+  module.exports = { resolveRowBank, matchBankByLabel, bankSelectOptionsHtml, sameSlipAccount, bankForSlipAccount };
 }

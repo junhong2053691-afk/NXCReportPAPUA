@@ -1,5 +1,5 @@
 // 单据 REF（CONTEXT.md「单据 REF」，2026-11-23 PAPUA 用户定）。
-// 充值审批进银行必须有单据、必须有 REF；REF 规范化后查重；REDEP 不要单据；提现这一期不管。
+// 充值审批进银行必须有单据、必须有 REF；REF 规范化后查重；REDEP 不要单据；提现 REF 选填、不查重。
 const test = require("node:test");
 const assert = require("node:assert/strict");
 
@@ -132,11 +132,65 @@ test("REDEP 不要单据、不要 REF", () => {
   assert.equal(ledger.slip_ref, "");
 });
 
-test("提现这一期不管 REF / 单据", () => {
+test("提现：不要单据，REF 选填（不填照样审批）", () => {
   const { db, bank } = setup();
   pending(db, "W1", { type: "WITHDRAW", slip: "" });
   const { ledger } = approve(db, "W1", { bank_account_id: bank });
   assert.equal(ledger.status, "withdraw");
+  assert.equal(ledger.slip_ref, "");
+});
+
+test("提现：填了 REF 规范化后写进流水与待审单；没带就用草稿；格式错 400", () => {
+  const { db, bank } = setup();
+  pending(db, "W1", { type: "WITHDRAW", slip: "" });
+  const { ledger } = approve(db, "W1", { bank_account_id: bank, slip_ref: " ft-2611 23ab " });
+  assert.equal(ledger.slip_ref, "FT261123AB");
+  assert.equal(pendingRow(db, "W1").slip_ref, "FT261123AB");
+
+  pending(db, "W2", { type: "WITHDRAW", slip: "", ref: "BSP99887766" });
+  assert.equal(approve(db, "W2", { bank_account_id: bank }).ledger.slip_ref, "BSP99887766");
+
+  pending(db, "W3", { type: "WITHDRAW", slip: "" });
+  assert.equal(errorOf(() => approve(db, "W3", { bank_account_id: bank, slip_ref: "1#2" }))?.status, 400);
+  assert.equal(pendingRow(db, "W3").state, "pending");
+});
+
+test("提现 REF 不查重：和已入账的 deposit / 别的提现同 REF 都照样过", () => {
+  const { db, bank } = setup();
+  pending(db, "D1");
+  approve(db, "D1", { bank_account_id: bank, slip_ref: "2632702061927004" });
+  pending(db, "W1", { type: "WITHDRAW", slip: "" });
+  pending(db, "W2", { type: "WITHDRAW", slip: "" });
+  assert.equal(approve(db, "W1", { bank_account_id: bank, slip_ref: "2632702061927004" }).ledger.slip_ref, "2632702061927004");
+  assert.equal(approve(db, "W2", { bank_account_id: bank, slip_ref: "2632702061927004" }).ledger.slip_ref, "2632702061927004");
+});
+
+test("提现拆分调钱：这一批的自付行都带 REF", () => {
+  const { db, bank } = setup();
+  pending(db, "W1", { type: "WITHDRAW", slip: "", amount: 300 });
+  const result = approve(db, "W1", {
+    mode: "help_split",
+    self_rows: [{ bank_account_id: bank, amount: 100 }, { bank_account_id: bank, amount: 200 }],
+    slip_ref: "RCPT0001",
+  });
+  assert.equal(result.ledgers.length, 2);
+  for (const row of result.ledgers) assert.equal(row.slip_ref, "RCPT0001");
+  assert.equal(pendingRow(db, "W1").slip_ref, "RCPT0001");
+});
+
+test("提现调钱（别家替我付）：流水带 REF", () => {
+  const { db } = setup();
+  pending(db, "W1", { type: "WITHDRAW", slip: "" });
+  const { ledger } = approve(db, "W1", { mode: "help", c_status: "RX66", slip_ref: "HELP-0001" });
+  assert.equal(ledger.status, "withdraw");
+  assert.equal(ledger.slip_ref, "HELP0001");
+});
+
+test("提现选 REDEP：不记 REF（草稿格式不对也不拦）", () => {
+  const { db } = setup();
+  pending(db, "W1", { type: "WITHDRAW", slip: "", ref: "x" });
+  const { ledger } = approve(db, "W1", { mode: "redeposit" });
+  assert.equal(ledger.status, "redeposit");
   assert.equal(ledger.slip_ref, "");
 });
 
@@ -156,15 +210,22 @@ test("接单区：两张待审充值单同 REF 互相提示；已入账用过的
   assert.equal(rows.D4.slip_ref_used_tx, "");
 });
 
-test("接单区存 REF：规范化、可清空、格式错 400、只认待处理的充值单", () => {
+test("接单区存 REF：规范化、可清空、格式错 400、只认待处理的充值 / 提现单", () => {
   const { db } = setup();
   pending(db, "D1");
   pending(db, "W1", { type: "WITHDRAW" });
+  pending(db, "B1", { type: "BONUS" });
   assert.equal(savePendingSlipRef(db, "alpha", "D1", "ft-1234 5678").slip_ref, "FT12345678");
   assert.equal(pendingRow(db, "D1").slip_ref_source, "manual");
   assert.equal(savePendingSlipRef(db, "alpha", "D1", "").slip_ref, "");
   assert.equal(errorOf(() => savePendingSlipRef(db, "alpha", "D1", "1#2"))?.status, 400);
-  assert.equal(errorOf(() => savePendingSlipRef(db, "alpha", "W1", "12345678"))?.status, 400);
+  // 提现：选填草稿，不算同 REF 提示（和 D 单同号也不挂）。
+  savePendingSlipRef(db, "alpha", "D1", "12345678");
+  const w = savePendingSlipRef(db, "alpha", "W1", "1234-5678");
+  assert.equal(w.slip_ref, "12345678");
+  assert.equal(w.slip_ref_dup_tx, "");
+  assert.equal(errorOf(() => savePendingSlipRef(db, "alpha", "W1", "1#2"))?.status, 400);
+  assert.equal(errorOf(() => savePendingSlipRef(db, "alpha", "B1", "12345678"))?.status, 400);
   assert.equal(errorOf(() => savePendingSlipRef(db, "beta", "D1", "12345678"))?.status, 404);
 });
 

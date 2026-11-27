@@ -367,13 +367,27 @@ test("驳回平台待审单：先在盘方驳回（原因写进备注），盘�
   assert.equal(audit.reason, "客户转错账");
 });
 
-test("驳回要写原因；没原因 400，一个盘方请求都不发", async () => {
+test("驳回原因选填（2026-11-27）：不带原因照样驳回，盘方备注只写「NXC Report 操作人」、不留空冒号", async () => {
   addPending("RJ-NOREASON");
-  const r = await reject("RJ-NOREASON", { reason: "  " });
+  platformHandler = () => ok({});
+  const r = await reject("RJ-NOREASON", {});
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(platformCalls.length, 1);
+  assert.equal(platformCalls[0].status, "REJECTED");
+  assert.match(platformCalls[0].remarks, /^NXC Report/);
+  assert.doesNotMatch(platformCalls[0].remarks, /:\s*$/);
+  assert.equal(pendingRow("RJ-NOREASON").state, "rejected");
+  const audit = db().prepare("SELECT reason FROM audit_events WHERE action = 'pending.rejected' ORDER BY id DESC").get();
+  assert.equal(audit.reason, "");
+});
+
+test("驳回原因超过 500 字：400，一个盘方请求都不发", async () => {
+  addPending("RJ-LONG");
+  const r = await reject("RJ-LONG", { reason: "x".repeat(501) });
   assert.equal(r.status, 400);
   assert.equal(platformCalls.length, 0);
-  assert.equal(pendingRow("RJ-NOREASON").state, "pending");
-  db().prepare("UPDATE bank_tx_pending SET state = 'expired' WHERE tx_id = 'RJ-NOREASON'").run();
+  assert.equal(pendingRow("RJ-LONG").state, "pending");
+  db().prepare("UPDATE bank_tx_pending SET state = 'expired' WHERE tx_id = 'RJ-LONG'").run();
 });
 
 test("驳回时盘方已完成：409，本地不动（该审批入账）", async () => {

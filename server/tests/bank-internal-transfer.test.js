@@ -153,3 +153,27 @@ test("没传 STATUS 时默认：负数 cash out、正数 cash in（不再默认 
   submitTransfer(db, "alpha", { ...base, direction: "in" }, actor);
   assert.deepEqual(newRows(db).map((r) => r.status), ["cash out", "cash in"]);
 });
+
+test("REF 选填：两户互转两条都带上（规范化、不查重）；单条调钱也带；格式错 400 且一条都不写", () => {
+  const { db, from, to } = setup();
+  db.exec("ALTER TABLE bank_ledger ADD COLUMN slip_ref TEXT NOT NULL DEFAULT ''");
+  submitTransfer(db, "alpha", internal(from, to, { slip_ref: "trf-0001 ab" }), actor);
+  const [out, inn] = newRows(db);
+  assert.equal(out.slip_ref, "TRF0001AB");
+  assert.equal(inn.slip_ref, "TRF0001AB");
+
+  // 同一个 REF 再用一次不拦（选填、不查重）。
+  const single = submitTransfer(db, "alpha", {
+    direction: "out", status: "cash out", amount: 10, bank_account_id: from,
+    entry_time: "2026-11-12 11:00:00", slip_ref: "TRF0001AB",
+  }, actor);
+  assert.equal(single.ledger.slip_ref, "TRF0001AB");
+
+  const before = newRows(db).length;
+  assert.throws(() => submitTransfer(db, "alpha", internal(from, to, { slip_ref: "1#2" }), actor), (e) => e.status === 400);
+  assert.equal(newRows(db).length, before);
+
+  // 不填就是空串，和以前一样。
+  const plain = submitTransfer(db, "alpha", { direction: "out", status: "cash out", amount: 5, bank_account_id: from, entry_time: "2026-11-12 12:00:00" }, actor);
+  assert.equal(plain.ledger.slip_ref, "");
+});

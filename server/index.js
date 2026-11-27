@@ -230,7 +230,7 @@ function pageLayout(title, active, body, script) {
 
 // 交易页（/bank-ledger.html）与交易记录页（/bank-transactions.html）共用同一份 bank-ledger.js，
 // 按 .bkv2 的 data-view 分流（2026-11-10 拆页）。两页的版本号必须一起换。
-const BANK_LEDGER_SCRIPTS = ["/js/ledger-bank-pick.js?v=20261106drill3", "/js/operation-target.js?v=20261106drill1", "/js/render-gate.js?v=20261106drill1", "/js/pending-filter.js?v=20261123slipref3", "/js/display-format.js?v=20261118papua1", "/js/cstatus-sheet.js?v=20261113dd4", "/js/bank-common.js?v=20261123cstatus1", "/js/split-allocation.js?v=20261113split2", "/js/bank-ledger.js?v=20261123cstatus1"];
+const BANK_LEDGER_SCRIPTS = ["/js/ledger-bank-pick.js?v=20261127slipbank1", "/js/operation-target.js?v=20261106drill1", "/js/render-gate.js?v=20261106drill1", "/js/pending-filter.js?v=20261123slipref3", "/js/display-format.js?v=20261118papua1", "/js/cstatus-sheet.js?v=20261113dd4", "/js/bank-common.js?v=20261123cstatus1", "/js/split-allocation.js?v=20261113split2", "/js/bank-ledger.js?v=20261127refnote1"];
 
 const pageRoutes = {
   "/": pageLayout(
@@ -319,8 +319,8 @@ const pageRoutes = {
   "/transactions.html": pageLayout(
     "\u5b9e\u65f6\u4ea4\u6613",
     "transactions",
-    '<div class="page-toolbar"><h1>\u5b9e\u65f6\u4ea4\u6613</h1><div id="tx-summary" class="panel-note"></div></div><div class="segment-tabs" id="type-tabs"><button type="button" class="seg-btn active" data-type="">\u5168\u90e8</button><button type="button" class="seg-btn" data-type="DEPOSIT">\u5145\u503c</button><button type="button" class="seg-btn" data-type="WITHDRAW">\u63d0\u73b0</button><button type="button" class="seg-btn" data-type="REDEPOSIT">Redeposit</button><button type="button" class="seg-btn" data-type="BONUS">Bonus</button><button type="button" class="seg-btn" data-type="MANUAL">Manual</button><button type="button" class="seg-btn" data-type="COMMISSION">Commission</button></div><div class="filters control-strip"><input id="q" placeholder="\u59d3\u540d/\u624b\u673a/\u4ea4\u6613\u53f7"><input type="date" id="date"><button class="btn btn-primary btn-sm" id="search-btn">\u641c\u7d22</button></div><div id="dep-channels" class="data-panel deposit-channel-panel" hidden></div><div class="table-wrap data-surface"><table data-m="title:4 meta:2,1 metric:6"><thead><tr><th>\u65f6\u95f4</th><th>\u7c7b\u578b</th><th>\u91cd\u65b0\u5145\u503c</th><th>\u59d3\u540d</th><th>\u624b\u673a</th><th>\u91d1\u989d</th><th>\u8fdb\u94b1\u65b9\u5f0f</th><th>\u6e20\u9053</th><th>\u72b6\u6001</th><th>\u4ea4\u6613\u53f7</th></tr></thead><tbody id="rows"></tbody></table></div><div class="pager" id="pager"></div>',
-    "/js/transactions.js?v=20261118papua2"
+    '<div class="page-toolbar"><h1>\u5b9e\u65f6\u4ea4\u6613</h1><div id="tx-summary" class="panel-note"></div></div><div class="segment-tabs" id="type-tabs"><button type="button" class="seg-btn active" data-type="">\u5168\u90e8</button><button type="button" class="seg-btn" data-type="DEPOSIT">\u5145\u503c</button><button type="button" class="seg-btn" data-type="WITHDRAW">\u63d0\u73b0</button><button type="button" class="seg-btn" data-type="REDEPOSIT">Redeposit</button><button type="button" class="seg-btn" data-type="BONUS">Bonus</button><button type="button" class="seg-btn" data-type="MANUAL">Manual</button><button type="button" class="seg-btn" data-type="COMMISSION">Commission</button></div><div class="filters control-strip"><input id="q" placeholder="\u59d3\u540d/\u624b\u673a/\u4ea4\u6613\u53f7"><input type="date" id="date"><button class="btn btn-primary btn-sm" id="search-btn">\u641c\u7d22</button></div><div id="dep-channels" class="data-panel deposit-channel-panel" hidden></div><div class="table-wrap data-surface"><table data-m="title:4 meta:2,1 metric:6"><thead><tr><th>\u65f6\u95f4</th><th>\u7c7b\u578b</th><th>\u91cd\u65b0\u5145\u503c</th><th>\u59d3\u540d</th><th>\u624b\u673a</th><th>\u91d1\u989d</th><th>\u8fdb\u94b1\u65b9\u5f0f</th><th>\u6e20\u9053</th><th>\u72b6\u6001</th><th>\u4ea4\u6613\u53f7</th><th>REF</th></tr></thead><tbody id="rows"></tbody></table></div><div class="pager" id="pager"></div>',
+    "/js/transactions.js?v=20261123ref1"
   ),
   "/deposit-leaderboard.html": pageLayout(
     "\u5145\u503c\u699c",
@@ -507,6 +507,7 @@ const pageRoutes = {
 <div class="form-group" id="trf-cstatus-group"><label>C STATUS (可选)</label>
 <input id="trf-cstatus" list="cstatus-datalist" data-cstatus-pick autocomplete="off" placeholder="使用已关联的 C STATUS"></div>
 <p class="modal-note" id="trf-cstatus-note">提现代付双方分别录入：客户所在公司在「待处理」里对这张提现单选「调钱」（记 WITHDRAW，放 HELP TRF），协助公司在这里录 CASH OUT；例如 EZ 帮 RX 付，RX 审批选调钱、C STATUS 填 EZ68，EZ 在这里录 CASH OUT、C STATUS 填 RX66。</p>
+<div class="form-group"><label for="trf-ref">REF（选填）</label><input id="trf-ref" class="mono" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="60" placeholder="回执 / 单据上的 REF" translate="no"></div>
 <div class="form-group"><label>REMARK</label><input id="trf-remark"></div>
 <p id="trf-err" class="form-error" role="alert" aria-live="polite"></p>
 <div class="actions"><button class="btn btn-outline btn-sm" id="trf-cancel">取消</button><button class="btn btn-success btn-sm" id="trf-submit">保存</button></div>
@@ -652,7 +653,7 @@ const pageRoutes = {
 <p id="adjust-err" class="form-error" role="alert" aria-live="polite"></p>
 <div class="actions"><button class="btn btn-outline btn-sm" id="adjust-cancel" type="button">取消</button><button class="btn btn-success btn-sm" id="adjust-submit" type="button">确认校正</button></div>
 </div></div>`,
-    ["/js/ledger-bank-pick.js?v=20261106drill3", "/js/operation-target.js?v=20261106drill1", "/js/render-gate.js?v=20261106drill1", "/js/display-format.js?v=20261118papua1", "/js/appeal-csv.js?v=20261118branch1", "/js/cstatus-sheet.js?v=20261113dd4", "/js/bank-common.js?v=20261123cstatus1", "/js/bank-channels.js?v=20261123cstatus1"]
+    ["/js/ledger-bank-pick.js?v=20261127slipbank1", "/js/operation-target.js?v=20261106drill1", "/js/render-gate.js?v=20261106drill1", "/js/display-format.js?v=20261118papua1", "/js/appeal-csv.js?v=20261118branch1", "/js/cstatus-sheet.js?v=20261113dd4", "/js/bank-common.js?v=20261123cstatus1", "/js/bank-channels.js?v=20261123cstatus1"]
   ),
   "/audit-history.html": pageLayout(
     "\u64cd\u4f5c\u5386\u53f2",
@@ -757,11 +758,11 @@ const pageRoutes = {
 pageRoutes["/index.html"] = pageRoutes["/"];
 
 const companyCompactEntryHtml = '<button type="button" class="company-compact-btn icon-btn" id="company-compact-btn" aria-label="切换公司" title="切换公司"><i data-lucide="building-2"></i><span class="icon-fallback" aria-hidden="true">公司</span></button>';
-const globalFeedbackHtml = '<div class="app-toast-stack" id="app-toast-stack" aria-live="polite" aria-relevant="additions"></div><div class="modal-overlay app-dialog-overlay" id="app-dialog-overlay" aria-hidden="true"><div class="modal app-dialog" data-tone="info"><h2 id="app-dialog-title">确认操作</h2><p class="app-dialog-message" id="app-dialog-message"></p><div class="app-dialog-prompt" id="app-dialog-prompt" hidden><label for="app-dialog-input" id="app-dialog-label">请输入</label><input id="app-dialog-input" autocomplete="off"><small class="form-hint" id="app-dialog-hint"></small></div><p class="form-error" id="app-dialog-error" role="alert" aria-live="polite"></p><div class="actions"><button class="btn btn-outline btn-sm" id="app-dialog-cancel" type="button" data-modal-dismiss>取消</button><button class="btn btn-primary btn-sm" id="app-dialog-confirm" type="button">确认</button></div></div></div>';
+const globalFeedbackHtml = '<div class="app-toast-stack" id="app-toast-stack" aria-live="polite" aria-relevant="additions"></div><div class="modal-overlay app-dialog-overlay" id="app-dialog-overlay" aria-hidden="true"><div class="modal app-dialog" data-tone="info"><h2 id="app-dialog-title">确认操作</h2><p class="app-dialog-message" id="app-dialog-message"></p><div class="reason-target app-dialog-target" id="app-dialog-target" translate="no" hidden></div><div class="app-dialog-prompt" id="app-dialog-prompt" hidden><label for="app-dialog-input" id="app-dialog-label">请输入</label><input id="app-dialog-input" autocomplete="off"><small class="form-hint" id="app-dialog-hint"></small></div><p class="form-error" id="app-dialog-error" role="alert" aria-live="polite"></p><div class="actions"><button class="btn btn-outline btn-sm" id="app-dialog-cancel" type="button" data-modal-dismiss>取消</button><button class="btn btn-primary btn-sm" id="app-dialog-confirm" type="button">确认</button></div></div></div>';
 // i18n.js holds the dictionary + translation engine. It is injected into <head> (ahead of the
 // render-blocking stylesheet) so the first paint is already in the saved language, instead of
 // painting Chinese and rewriting it after the two vendored scripts at the end of <body> load.
-const i18nHeadHtml = '<script src="/js/i18n.js?v=20261123slipref3"></script>';
+const i18nHeadHtml = '<script src="/js/i18n.js?v=20261127refnote1"></script>';
 // One full translation pass at the end of <body>, where the whole document
 // exists but the two vendored scripts below have not been fetched yet. Anything
 // painted while they load is already in the right language. Must come after
@@ -773,7 +774,7 @@ for (const route of Object.keys(pageRoutes)) {
     .replace('<link rel="stylesheet" href="/css/style.css?v=20260812transferfix1">', i18nHeadHtml + '<link rel="stylesheet" href="/css/style.css?v=20260812transferfix1">')
     .replace('<div class="company-bar glass-control" id="company-bar">', '<div class="company-bar glass-control" id="company-bar">' + companyCompactEntryHtml)
     .replace('<script src="/vendor/lucide-1.65.0.min.js"></script>', globalFeedbackHtml + i18nBootHtml + '<script src="/vendor/lucide-1.65.0.min.js"></script>')
-    .replace('/css/style.css?v=20260812transferfix1', '/css/style.css?v=20261123cstatus1')
+    .replace('/css/style.css?v=20260812transferfix1', '/css/style.css?v=20261127refnote1')
     .replace('/js/customer-detail.js?v=20260731bankfix4', '/js/customer-detail.js?v=20261109mtd1')
     .replace('/css/style.css?v=20260802topbarflow1', '/css/style.css?v=20261001archive1')
     .replace('/js/app.js?v=20260802platformsound3', '/js/app.js?v=20261118branch1');

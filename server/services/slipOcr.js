@@ -134,4 +134,9 @@ function startSlipOcr(getDb, { intervalMs = TICK_MS } = {}) {
   console.log(`[slip-ocr] 单据识别队列已启动（每 ${Math.round(intervalMs / 1000)}s 一轮）`);
 }
 
-module.exports = { processSlipOcrQueue, startSlipOcr, realEngine, MAX_ATTEMPTS, RETRY_MS };
+// 接单区要知道「识别中」那个小标该不该挂：队列没启动（config 关了）或引擎正在 5 分钟冷却期都算不在跑。
+function isSlipOcrRunning(now = Date.now()) {
+  return Boolean(timer) && now >= engineDownUntil;
+}
+
+module.exports = { processSlipOcrQueue, startSlipOcr, isSlipOcrRunning, realEngine, MAX_ATTEMPTS, RETRY_MS };
