@@ -3,7 +3,9 @@
 // - 自付行 = 本公司户口 + 金额，一批最多 10 个不同户口，同一户口可以填多行；
 // - 协助方行 = C STATUS + 金额；
 // - 至少 1 行，合计 ≤ 还差（少于还差就是分批付，单子留在接单区）；
-// - 余额不够不拦，只把「付后」< 0 的行标红。同一户口填多行时「付后」逐行累减。
+// - 「付后」= 余额 − 金额 − 手续费（fee，每个自付行各扣一次），同一户口填多行时逐行累减；
+//   **付后 < 0 是错误、不能提交**（PAPUA 2026-11-27 推翻原版「余额不拦」，docs/adr/0001）。
+//   服务端 bankApply.assertCanPayFromBank 是同一个判法，这里只是早点提示。协助方行不扣、不看余额。
 // 完全空白的行（户口 / C STATUS 和金额都没填）当作没有。
 const SPLIT_MAX_SELF_BANKS = 10;
 
@@ -21,7 +23,9 @@ function computeSplitAllocation(input) {
   const fmt = typeof o.fmt === "function" ? o.fmt : (n) => Number(n).toFixed(2);
   const targetCents = Math.max(0, Math.round(Number(o.remaining || 0) * 100));
   const balances = o.balances || {};
+  const feeCents = Math.max(0, Math.round(Math.abs(Number(o.fee) || 0) * 100));
   const running = {};
+  let short = false;
   let invalidSelf = false;
   let invalidHelper = false;
   const banks = new Set();
@@ -42,13 +46,15 @@ function computeSplitAllocation(input) {
       if (balances[bankId] != null && Number.isFinite(Number(balances[bankId]))) {
         const startCents = Math.round(Number(balances[bankId]) * 100);
         const before = running[bankId] != null ? running[bankId] : startCents;
-        running[bankId] = before - Math.max(0, cents);
+        running[bankId] = before - Math.max(0, cents) - (cents > 0 ? feeCents : 0);
         balance = startCents / 100;
         after = running[bankId] / 100;
       }
     }
     if (valid) selfRows.push({ bank_account_id: Number(bankId), amount: cents / 100 });
-    return { blank: false, valid, balance, after, negative: after != null && after < 0 };
+    const negative = after != null && after < 0;
+    if (negative) short = true;
+    return { blank: false, valid, balance, after, negative };
   });
 
   (Array.isArray(o.helperRows) ? o.helperRows : []).forEach((r) => {
@@ -73,6 +79,7 @@ function computeSplitAllocation(input) {
   else if (banks.size > SPLIT_MAX_SELF_BANKS) error = "一次最多 10 个不同的自付户口";
   else if (!selfRows.length && !helperRows.length) error = "请至少填写 1 个自付户口或协助方";
   else if (remainingCents < 0) error = `超出 ${fmt(Math.abs(remainingCents) / 100)}`;
+  else if (short) error = feeCents ? "余额不够付（含手续费），先审批充值或调钱进来" : "余额不够付，先审批充值或调钱进来";
 
   const valid = !error;
   const partial = valid && remainingCents > 0;

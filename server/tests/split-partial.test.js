@@ -53,7 +53,17 @@ function withdrawPending(db, txId, amount) {
   ).run(txId, amount, `${DAY} 10:00:00`);
 }
 
-const accounts = (db, n) => Array.from({ length: n }, (_, i) => addAccount(db, { bank_branch: `Bank ${i + 1}` }));
+// 自付户口余额不够会被拦（docs/adr/0001），先给每户存一笔；余额断言看「付掉多少」= 余额 − FUND。
+const FUND = 1000000;
+const accounts = (db, n) => Array.from({ length: n }, (_, i) => {
+  const id = addAccount(db, { bank_branch: `Bank ${i + 1}` });
+  db.prepare(
+    `INSERT INTO bank_ledger (bank_account_id, company_id, entry_time, status, amount_in)
+     VALUES (?, 'alpha', '2026-09-30 10:00:00', 'cash in', ?)`
+  ).run(id, FUND);
+  return id;
+});
+const spent = (db, id) => balanceFromLedger(db, id) - FUND;
 const pendingRow = (db, txId) => db.prepare("SELECT * FROM bank_tx_pending WHERE tx_id = ?").get(txId);
 const ledgersOf = (db, txId) => db.prepare("SELECT * FROM bank_ledger WHERE tx_id = ? ORDER BY id").all(txId);
 const split = (db, txId, body) => approvePendingTx(db, "alpha", txId, { mode: "help_split", ...body }, actor);
@@ -102,7 +112,7 @@ test("全部自家付：10 个户口各 1000 付满 10000 → 10 条 withdraw �
     assert.equal(l.help_amount, 0);
     assert.equal(l.bank_account_id, ids[i]);
     assert.ok(l.bank_acc.startsWith(`Bank ${i + 1}`));
-    assert.equal(balanceFromLedger(db, ids[i]), -1000);
+    assert.equal(spent(db,ids[i]), -1000);
   }
   const p = pendingRow(db, "w1");
   assert.equal(p.state, "approved");
@@ -121,7 +131,7 @@ test("一批最多 10 个不同户口；同一户口可以填多行，不算两�
   rows.push({ bank_account_id: ids[0], amount: 100 });
   const { ledgers } = split(db, "w2", { self_rows: rows });
   assert.equal(ledgers.length, 11);
-  assert.equal(balanceFromLedger(db, ids[0]), -200, "同一户口两行各一条流水，余额相加");
+  assert.equal(spent(db,ids[0]), -200, "同一户口两行各一条流水，余额相加");
 });
 
 test("自付行要有户口和正数金额；户口必须是本公司运营中", () => {
@@ -145,7 +155,7 @@ test("分批付：先付 200 留在接单区显示已付 / 还差，再付 800 �
 
   const first = split(db, "w4", { self_rows: [{ bank_account_id: a, amount: 100 }, { bank_account_id: b, amount: 100 }] });
   assert.equal(pendingRow(db, "w4").state, "pending");
-  assert.equal(balanceFromLedger(db, a), -100, "付一部分也马上扣余额");
+  assert.equal(spent(db,a), -100, "付一部分也马上扣余额");
   const listed = listPendingTx(db, "alpha").find((r) => r.tx_id === "w4");
   assert.equal(listed.paid_amount, 200);
   assert.equal(listed.remaining_amount, 800);
@@ -246,7 +256,7 @@ test("删一批：付满关掉的单重新打开，还差 = 删掉的那批；�
   assert.equal(p.state, "pending");
   assert.equal(p.approve_mode, "");
   assert.equal(listPendingTx(db, "alpha")[0].remaining_amount, 300);
-  assert.equal(balanceFromLedger(db, b), 0);
+  assert.equal(spent(db,b), 0);
   assert.ok(balanceLog(db, "w10"), "账上还有这张单的钱，同步侧的防重锁不能删");
 });
 
@@ -297,7 +307,7 @@ test("恢复一批：恢复后不超过平台单金额就放行；付满则关�
   assert.equal(restoreConflictForDeleted(db, deleted), null);
   assert.equal(restoreRow(db, deleted), "approved");
   assert.equal(pendingRow(db, "w14").state, "approved");
-  assert.equal(balanceFromLedger(db, b), -300);
+  assert.equal(spent(db,b), -300);
 });
 
 test("恢复一批：恢复后会超过平台单金额就是重复入账，报冲突", () => {

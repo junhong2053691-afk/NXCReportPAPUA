@@ -178,6 +178,7 @@ test("提现 REF 不查重：和已入账的 deposit / 别的提现同 REF 都�
 
 test("提现拆分调钱：这一批的自付行都带 REF", () => {
   const { db, bank } = setup();
+  fund(db, bank);
   pending(db, "W1", { type: "WITHDRAW", slip: "", amount: 300 });
   const result = approve(db, "W1", {
     mode: "help_split",

@@ -84,9 +84,16 @@ test("调钱与协助方的 CASH OUT 对平（Excel：一边 IN 一边 OUT）", 
   assert.deepStrictEqual(report(db, "beta").reconcileAlerts, []);
 });
 
+// 自付户口余额不够会被拦（docs/adr/0001）：在报表日之前存一笔，当天的报表不受影响。
+function fundedAccount(db) {
+  const a = addAccount(db, { company_id: "alpha" });
+  addLedger(db, a, 100000, "2026-09-30", { status: "cash in" });
+  return a;
+}
+
 test("拆分调钱：协助部分同样是 withdraw + help_amount，不进 IN 列，WITHDRAW 是全额", () => {
   const db = setup();
-  const a = addAccount(db, { company_id: "alpha" });
+  const a = fundedAccount(db);
   withdrawPending(db, "w3", 500);
   const { ledgers } = approvePendingTx(db, "alpha", "w3", {
     mode: "help_split", self_amount: 300, self_bank_account_id: a, splits: [{ c_status: "RX66", amount: 200 }],
@@ -109,7 +116,7 @@ test("拆分调钱：协助部分同样是 withdraw + help_amount，不进 IN �
 // C STATUS 表按名字求和，两行和一行合计金额结果一样。
 test("拆分调钱：同一个 C STATUS 可以填多行，各自一条流水，C STATUS 表相加", () => {
   const db = setup();
-  const a = addAccount(db, { company_id: "alpha" });
+  const a = fundedAccount(db);
   withdrawPending(db, "w4", 500);
   const { ledgers, transfer_group_id } = approvePendingTx(db, "alpha", "w4", {
     mode: "help_split", self_amount: 100, self_bank_account_id: a,

@@ -2426,6 +2426,7 @@
       selfRows: pendingSelfRows(tr),
       helperRows: pendingSplitRows(tr),
       balances: pendingSplitBalances(),
+      fee: transferFee,
       fmt,
     });
   }

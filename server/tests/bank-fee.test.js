@@ -239,6 +239,51 @@ test("每日归零户按页面显示的当日余额判（昨天的钱不算今�
   );
 });
 
+// ---- ticket 03：拆分调钱 ----------------------------------------------------------
+
+test("拆分：每个自付行各记一笔手续费（同批组号、fee_of_id 各指各的），协助方不扣", () => {
+  const { db, bank } = setup();
+  pendingTx(db, "s1", "WITHDRAW", 300);
+  const { ledgers, transfer_group_id: group, closed } = approvePendingTx(db, "alpha", "s1", {
+    mode: "help_split",
+    self_rows: [{ bank_account_id: bank, amount: 100 }, { bank_account_id: bank, amount: 150 }],
+    splits: [{ c_status: "OTHER", amount: 50 }],
+  }, actor);
+  assert.strictEqual(closed, true, "已付只算 withdraw：100 + 150 + 50 = 300，手续费不算");
+  const fees = ledgers.filter((r) => r.status === "bank fee");
+  const selfs = ledgers.filter((r) => r.status === "withdraw" && r.bank_account_id === bank);
+  assert.strictEqual(fees.length, 2);
+  assert.deepStrictEqual(fees.map((f) => f.fee_of_id).sort(), selfs.map((s) => s.id).sort());
+  assert.ok(fees.every((f) => f.transfer_group_id === group && f.bank_account_id === bank));
+  assert.strictEqual(round2(accountRow(db, bank).balance), 1000 - 250 - 1);
+
+  // 删一批 = 整组删，手续费一起走
+  const ids = ledgerRowsToDelete(db, "alpha", selfs[0]).map((r) => r.id).sort();
+  assert.deepStrictEqual(ids, ledgers.map((r) => r.id).sort());
+});
+
+test("拆分：同户口两行合并判余额（50 + 50 + 2 × 0.5 = 101）", () => {
+  const { db, bank } = setup();
+  const body = { mode: "help_split", self_rows: [{ bank_account_id: bank, amount: 50 }, { bank_account_id: bank, amount: 50 }] };
+  setBalance(db, bank, 100.99);
+  pendingTx(db, "s2", "WITHDRAW", 100);
+  assert.throws(() => prepareApproval(db, "alpha", "s2", body), (e) => e.code === "INSUFFICIENT_BALANCE" && /101\.00/.test(e.message));
+  assert.throws(() => approvePendingTx(db, "alpha", "s2", body, actor), (e) => e.code === "INSUFFICIENT_BALANCE");
+  assert.deepStrictEqual(ledgerFor(db), []);
+
+  setBalance(db, bank, 101);
+  approvePendingTx(db, "alpha", "s2", body, actor);
+  assert.strictEqual(round2(accountRow(db, bank).balance), 0);
+});
+
+test("拆分：只有协助方行不看我方余额", () => {
+  const { db, bank } = setup();
+  setBalance(db, bank, 0);
+  pendingTx(db, "s3", "WITHDRAW", 100);
+  approvePendingTx(db, "alpha", "s3", { mode: "help_split", splits: [{ c_status: "OTHER", amount: 100 }] }, actor);
+  assert.ok(!ledgerFor(db).some((r) => r.status === "bank fee"));
+});
+
 test("前端 withdrawPayPlan 与服务端同一判法：余额 ≥ 金额 + 手续费才够", () => {
   const { withdrawPayPlan, withdrawBankLabel } = require("../../public/js/ledger-bank-pick");
   assert.deepStrictEqual(withdrawPayPlan(100, 0.5, 100.5), { total: 100.5, fee: 0.5, enough: true });

@@ -354,8 +354,9 @@ function feeFor(db, companyId) {
 // 我方户口付出 amount 之前的余额闸（docs/adr/0001：余额 < 金额 + 手续费 → 拦死，无例外）。
 // 余额 = 页面显示 / 超上限报警同一个数（displayBalanceForAccount，今天）：问的是「户口里现在有没有这么多钱」。
 // 预检（回写盘方之前）和写账事务里各调一次，两次之间别的审批用掉的钱也拦得住。
-function assertCanPayFromBank(db, companyId, bank, amount) {
-  const feeCents = cents(feeFor(db, companyId));
+// transfers = 这次从这户转出几笔（拆分调钱同户口多行就是多笔，每笔各扣一次手续费），amount 是它们的合计。
+function assertCanPayFromBank(db, companyId, bank, amount, transfers = 1) {
+  const feeCents = cents(feeFor(db, companyId)) * Math.max(1, Number(transfers) || 1);
   const needCents = cents(money(amount)) + feeCents;
   const haveCents = cents(displayBalanceForAccount(db, bank));
   if (haveCents >= needCents) return;
@@ -368,6 +369,20 @@ function assertCanPayFromBank(db, companyId, bank, amount) {
     ),
     { status: 409, code: "INSUFFICIENT_BALANCE" }
   );
+}
+
+// 拆分调钱一批的自付行按户口合并后逐户过闸：该户本批金额之和 + 行数 × 手续费 ≤ 余额。
+function assertSplitSelfRowsPayable(db, companyId, selfRows) {
+  const byBank = new Map();
+  for (const row of selfRows || []) {
+    const hit = byBank.get(row.bank.id) || { bank: row.bank, cents: 0, count: 0 };
+    hit.cents += cents(row.amount);
+    hit.count += 1;
+    byBank.set(row.bank.id, hit);
+  }
+  for (const { bank, cents: c, count } of byBank.values()) {
+    assertCanPayFromBank(db, companyId, bank, c / 100, count);
+  }
 }
 
 // 给我方户口转出的一笔（parentRow，刚写进 bank_ledger 的那行）记手续费。**所有扣费点只调这一个**。
@@ -811,6 +826,8 @@ function prepareApproval(db, companyId, txId, body) {
         { status: 400 }
       );
     }
+    // 自付户口余额不够付（含每行手续费）就拦：拆分第一批会回写盘方，必须在那之前（docs/adr/0001）。
+    assertSplitSelfRowsPayable(db, companyId, splitSelfRows);
   }
 
   // 调钱 / 本户两种模式的户口与 C STATUS 预检。与下面 runAtomic 里的检查同条件（那边照旧再查一遍）；
@@ -891,8 +908,10 @@ function approvePendingTx(db, companyId, txId, body, actor) {
       const splitGroupId = makeTransferGroupId();
       const splitParts = splitSelfRows.length + splitRows.length;
       const ledgers = [];
+      // 写账事务里再判一次（预检之后别的审批可能已经用掉这些户的钱）。
+      assertSplitSelfRowsPayable(db, companyId, splitSelfRows);
       splitSelfRows.forEach((row, index) => {
-        ledgers.push(insertLedger(db, {
+        const selfLedger = insertLedger(db, {
           bank_account_id: row.bank.id,
           company_id: companyId,
           entry_time: entryTime,
@@ -906,7 +925,11 @@ function approvePendingTx(db, companyId, txId, body, actor) {
           auto_generated: 1,
           transfer_group_id: splitGroupId,
           slip_ref: slipRef,
-        }));
+        });
+        ledgers.push(selfLedger);
+        // 每个自付行是一笔真实转账，各扣一次手续费（同组，删一批时一起删）。协助方行不扣。
+        const feeRow = insertTransferFee(db, companyId, selfLedger);
+        if (feeRow) ledgers.push(feeRow);
       });
       splitRows.forEach((row, index) => {
         upsertCStatusOptions(db, companyId, row.c_status, null);

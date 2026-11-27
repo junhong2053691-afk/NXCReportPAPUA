@@ -7,7 +7,11 @@ const { computeSplitAllocation } = require("../../public/js/split-allocation");
 const run = (o) => computeSplitAllocation({ remaining: 1000, balances: { 1: 1000, 2: 100 }, ...o });
 
 test("全部自家户口付满：valid，不是分批，提交 self_rows", () => {
-  const s = run({ selfRows: [{ bank_account_id: "1", amount: "600" }, { bank_account_id: "2", amount: "400" }] });
+  // 户口 2 默认只有 100：余额不够会被拦（docs/adr/0001），这条测的是付满，给够余额。
+  const s = run({
+    balances: { 1: 1000, 2: 1000 },
+    selfRows: [{ bank_account_id: "1", amount: "600" }, { bank_account_id: "2", amount: "400" }],
+  });
   assert.equal(s.valid, true);
   assert.equal(s.partial, false);
   assert.equal(s.error, "");
@@ -47,7 +51,8 @@ test("一批最多 10 个不同户口；同一户口多行只算一个", () => {
   assert.equal(run({ selfRows: sameTwice }).valid, true);
 });
 
-test("余额 · 付后：同户口逐行累减，付后 < 0 标红但照样可以提交（余额不拦）", () => {
+// PAPUA 2026-11-27 推翻了原版「余额不拦」（docs/adr/0001）：付后 < 0 是错误，不能提交。
+test("余额 · 付后：同户口逐行累减，付后 < 0 标红且不能提交（余额不够拦死）", () => {
   const s = run({
     selfRows: [
       { bank_account_id: "2", amount: "60" },
@@ -60,7 +65,22 @@ test("余额 · 付后：同户口逐行累减，付后 < 0 标红但照样可�
     [100, -20, true],
     [1000, 900, false],
   ]);
-  assert.equal(s.valid, true);
+  assert.equal(s.valid, false);
+  assert.match(s.error, /余额不够/);
+});
+
+test("付后扣手续费：每个自付行各扣一次，同户口两行就是两次", () => {
+  const two = (balance2) => computeSplitAllocation({
+    remaining: 1000,
+    fee: 0.5,
+    balances: { 1: 1000, 2: balance2 },
+    selfRows: [{ bank_account_id: "2", amount: "50" }, { bank_account_id: "2", amount: "50" }],
+  });
+  assert.deepEqual(two(101).selfView.map((v) => v.after), [50.5, 0]);
+  assert.equal(two(101).valid, true);
+  assert.equal(two(100.99).valid, false, "需要 50 + 50 + 2 × 0.5 = 101");
+  const helperOnly = computeSplitAllocation({ remaining: 100, fee: 0.5, helperRows: [{ c_status: "X", amount: "100" }] });
+  assert.equal(helperOnly.valid, true, "协助方行不扣手续费、不看余额");
 });
 
 // 2026-11-13 上线后员工截图：协助方填 -201.33 / -100（习惯把付出去的钱写成负数）被判成「没填金额」。

@@ -28,6 +28,13 @@ function seed() {
   ).run(name).lastInsertRowid);
   bankA = add("CBA");
   bankB = add("NAB");
+  // 这里测分批接线，不测手续费（bank-fee.test.js 管）；自付户口余额不够会被拦（docs/adr/0001），先存够钱。
+  db.prepare("UPDATE companies SET transfer_fee = 0 WHERE id = 'alpha'").run();
+  const fund = db.prepare(
+    "INSERT INTO bank_ledger (bank_account_id, company_id, entry_time, status, amount_in) VALUES (?, 'alpha', '2026-11-12 10:00:00', 'cash in', 100000)"
+  );
+  fund.run(bankA);
+  fund.run(bankB);
   const pending = db.prepare(
     `INSERT INTO bank_tx_pending (company_id, tx_id, tx_type, amount, username, name, tx_time, state)
      VALUES ('alpha', ?, 'WITHDRAW', ?, 'cust', 'Customer', '2026-11-13 10:00:00', 'pending')`
