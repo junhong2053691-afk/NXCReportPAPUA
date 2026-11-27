@@ -351,6 +351,25 @@ function feeFor(db, companyId) {
   }
 }
 
+// 我方户口付出 amount 之前的余额闸（docs/adr/0001：余额 < 金额 + 手续费 → 拦死，无例外）。
+// 余额 = 页面显示 / 超上限报警同一个数（displayBalanceForAccount，今天）：问的是「户口里现在有没有这么多钱」。
+// 预检（回写盘方之前）和写账事务里各调一次，两次之间别的审批用掉的钱也拦得住。
+function assertCanPayFromBank(db, companyId, bank, amount) {
+  const feeCents = cents(feeFor(db, companyId));
+  const needCents = cents(money(amount)) + feeCents;
+  const haveCents = cents(displayBalanceForAccount(db, bank));
+  if (haveCents >= needCents) return;
+  const f = (c) => (c / 100).toFixed(2);
+  throw Object.assign(
+    new Error(
+      `${bankAccLabel(bank)} 余额 ${f(haveCents)}，不够付 ${f(needCents)}`
+      + (feeCents ? `（含手续费 ${f(feeCents)}）` : "")
+      + "。先审批充值或调钱进来"
+    ),
+    { status: 409, code: "INSUFFICIENT_BALANCE" }
+  );
+}
+
 // 给我方户口转出的一笔（parentRow，刚写进 bank_ledger 的那行）记手续费。**所有扣费点只调这一个**。
 // 设置为 0、或那笔没绑我方户口 → 什么都不写，返回 null。
 // 不挂 tx_id：已付 / 防重锁 / 恢复冲突都按 tx_id 找行，手续费混进去会被当成同一张单的另一笔。
@@ -814,9 +833,13 @@ function prepareApproval(db, companyId, txId, body) {
     const bankId = Number(body.bank_account_id);
     if (!bankId) throw Object.assign(new Error("请选择银行账户"), { status: 400 });
     const bank = db
-      .prepare(`SELECT id FROM bank_accounts WHERE id = ? AND company_id = ? AND ${SQL_OPERATING}`)
+      .prepare(`SELECT * FROM bank_accounts WHERE id = ? AND company_id = ? AND ${SQL_OPERATING}`)
       .get(bankId, companyId);
     if (!bank) throw Object.assign(new Error("银行账户无效、已封禁或已归档"), { status: 400 });
+    // 提现从这个户付出去：余额不够付「金额 + 手续费」在回写盘方之前就拦下。
+    if (String(pending.tx_type || "").toUpperCase() === "WITHDRAW") {
+      assertCanPayFromBank(db, companyId, bank, pending.amount);
+    }
   }
 
   // 单据 REF（CONTEXT.md「单据 REF」）：充值进银行必须有单据、有 REF、不重复。放在预检里，
@@ -1015,6 +1038,8 @@ function approvePendingTx(db, companyId, txId, body, actor) {
     if (!bank) throw Object.assign(new Error("银行账户无效、已封禁或已归档"), { status: 400 });
 
     const isDep = pending.tx_type === "DEPOSIT";
+    // 写账事务里再判一次：预检之后别的审批可能已经用掉这户的钱。
+    if (!isDep) assertCanPayFromBank(db, companyId, bank, pending.amount);
     const ledger = insertLedger(db, {
       bank_account_id: bankId,
       company_id: companyId,

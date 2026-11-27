@@ -92,13 +92,34 @@ function bankForSlipAccount(banks, account) {
   return hits.length === 1 ? hits[0] : null;
 }
 
+// 提现从某户付出去要多少、够不够（CONTEXT.md「半自动提现」）。与服务端 bankApply.assertCanPayFromBank
+// 同一个判法（按分算，余额 ≥ 金额 + 手续费才够）；这里只是早点提示，服务端才是闸。
+function withdrawPayPlan(amount, fee, balance) {
+  const c = (n) => Math.round(Math.abs(Number(n) || 0) * 100);
+  const feeCents = c(fee);
+  const totalCents = c(amount) + feeCents;
+  const balanceCents = Math.round((Number(balance) || 0) * 100);
+  return { total: totalCents / 100, fee: feeCents / 100, enough: balanceCents >= totalCents };
+}
+
+// 提现单 BANK 下拉的选项文字：户名 · 当前余额，不够付的挂 ⚠（2026-11-28 用户定：**顺序照旧固定**，
+// 不按余额重排——原版演练里重排导致连环误点）。money 是格式化函数。
+function withdrawBankLabel(label, balance, plan, money) {
+  return `${label} · ${money(balance)}${plan && !plan.enough ? " ⚠" : ""}`;
+}
+
 if (typeof window !== "undefined") {
   window.resolveRowBank = resolveRowBank;
   window.matchBankByLabel = matchBankByLabel;
   window.bankSelectOptionsHtml = bankSelectOptionsHtml;
   window.sameSlipAccount = sameSlipAccount;
   window.bankForSlipAccount = bankForSlipAccount;
+  window.withdrawPayPlan = withdrawPayPlan;
+  window.withdrawBankLabel = withdrawBankLabel;
 }
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { resolveRowBank, matchBankByLabel, bankSelectOptionsHtml, sameSlipAccount, bankForSlipAccount };
+  module.exports = {
+    resolveRowBank, matchBankByLabel, bankSelectOptionsHtml, sameSlipAccount, bankForSlipAccount,
+    withdrawPayPlan, withdrawBankLabel,
+  };
 }

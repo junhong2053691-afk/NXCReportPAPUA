@@ -1461,6 +1461,17 @@ const SPLIT_PARTIAL_EN = {
 };
 Object.assign(I18N.zh, Object.fromEntries(Object.keys(SPLIT_PARTIAL_EN).map((k) => [k, k])));
 Object.assign(I18N.en, SPLIT_PARTIAL_EN);
+
+// 半自动提现 · 转账手续费（2026-11-28，CONTEXT.md「半自动提现」）
+const WITHDRAW_FEE_EN = {
+  "实际转出": "Transfer out",
+  "含手续费": "incl. fee",
+  "余额不够": "Not enough balance",
+  "先审批充值或调钱进来": "approve a deposit or move money in first",
+  "余额不够付这笔提现（含手续费）": "Not enough balance for this withdrawal (incl. fee)",
+};
+Object.assign(I18N.zh, Object.fromEntries(Object.keys(WITHDRAW_FEE_EN).map((k) => [k, k])));
+Object.assign(I18N.en, WITHDRAW_FEE_EN);
 Object.assign(I18N.en, {
   "编": "E",
   "存": "S",

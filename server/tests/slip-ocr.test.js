@@ -208,7 +208,7 @@ test("「识别中」开关：队列没启动时 ocr_running 为 false，GET /pe
   const fs = require("node:fs");
   const path = require("node:path");
   const routes = fs.readFileSync(path.join(__dirname, "../routes/banks.js"), "utf8");
-  assert.match(routes, /res\.json\(\{ rows, count: rows\.length, ocr_running: isSlipOcrRunning\(\) \}\)/);
+  assert.match(routes, /res\.json\(\{ rows, count: rows\.length, ocr_running: isSlipOcrRunning\(\),/);
   const page = fs.readFileSync(path.join(__dirname, "../../public/js/bank-ledger.js"), "utf8");
   assert.match(page, /slipOcrRunning = Boolean\(tx\.ocr_running\)/);
   assert.match(page, /if \(!slipOcrRunning \|\| !flags \|\| flags\.tx_type !== "DEPOSIT"\) return false;/, "队列不在跑就不挂「识别中」");

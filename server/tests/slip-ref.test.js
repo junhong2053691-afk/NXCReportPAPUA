@@ -132,8 +132,17 @@ test("REDEP 不要单据、不要 REF", () => {
   assert.equal(ledger.slip_ref, "");
 });
 
+// 提现本户付款余额不够会被拦（docs/adr/0001），这几条测的是 REF，先给户口存够钱。
+function fund(db, bank, amount = 10000) {
+  db.prepare(
+    `INSERT INTO bank_ledger (bank_account_id, company_id, entry_time, status, amount_in)
+     VALUES (?, 'alpha', '2026-11-22 10:00:00', 'cash in', ?)`
+  ).run(bank, amount);
+}
+
 test("提现：不要单据，REF 选填（不填照样审批）", () => {
   const { db, bank } = setup();
+  fund(db, bank);
   pending(db, "W1", { type: "WITHDRAW", slip: "" });
   const { ledger } = approve(db, "W1", { bank_account_id: bank });
   assert.equal(ledger.status, "withdraw");
@@ -142,6 +151,7 @@ test("提现：不要单据，REF 选填（不填照样审批）", () => {
 
 test("提现：填了 REF 规范化后写进流水与待审单；没带就用草稿；格式错 400", () => {
   const { db, bank } = setup();
+  fund(db, bank);
   pending(db, "W1", { type: "WITHDRAW", slip: "" });
   const { ledger } = approve(db, "W1", { bank_account_id: bank, slip_ref: " ft-2611 23ab " });
   assert.equal(ledger.slip_ref, "FT261123AB");
@@ -157,6 +167,7 @@ test("提现：填了 REF 规范化后写进流水与待审单；没带就用草
 
 test("提现 REF 不查重：和已入账的 deposit / 别的提现同 REF 都照样过", () => {
   const { db, bank } = setup();
+  fund(db, bank);
   pending(db, "D1");
   approve(db, "D1", { bank_account_id: bank, slip_ref: "2632702061927004" });
   pending(db, "W1", { type: "WITHDRAW", slip: "" });

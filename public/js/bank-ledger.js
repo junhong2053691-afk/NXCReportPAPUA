@@ -1201,6 +1201,7 @@
     renderReportPanel();
     renderCstatusPanel();
     applyCStatusVisibility();
+    refreshWithdrawBankSelects(); // 日报重拉 = 余额可能变了，提现下拉的余额与够不够跟着换
   }
   function reportValClass(label, value, isMetric) {
     if (isMetric) return "";
@@ -1544,6 +1545,65 @@
     return window.bankSelectOptionsHtml(usableBanks(), tabLabel);
   }
 
+  // ---- 半自动提现（CONTEXT.md「半自动提现」）-----------------------------------------
+  // 提现单 BANK 下拉：员工自己选（不预选），顺序照旧固定（2026-11-28 用户定：不按余额重排，
+  // 原版演练里重排导致连环误点），每个户口带当前余额，不够付「金额 + 手续费」的挂 ⚠。
+  // 余额 = 渠道列表 BALANCE 同一个数（bankDisplayBalance）。服务端 assertCanPayFromBank 才是闸。
+  function withdrawBankOptionsHtml(amount, selected) {
+    return window.bankSelectOptionsHtml(usableBanks(), (b) => {
+      const balance = BC.bankDisplayBalance(b, dailyReport);
+      return window.withdrawBankLabel(tabLabel(b), balance, window.withdrawPayPlan(amount, transferFee, balance), fmt);
+    }, selected);
+  }
+  // 「实际转出 K100.50（含手续费 K0.50）」+ 选中户不够付时的提示与禁用审批。只管「本户」模式。
+  function updateWithdrawPayGate(tr) {
+    if (!tr || tr.dataset.txType !== "WITHDRAW") return;
+    const note = tr.querySelector(".pend-pay-note");
+    if (!note) return;
+    const onBank = (tr.querySelector(".pend-mode")?.value || "bank") === "bank";
+    note.hidden = !onBank;
+    if (!onBank) return;
+    const sel = tr.querySelector("select.pend-bank-withdraw");
+    const bank = usableBanks().find((b) => String(b.id) === String(sel?.value || ""));
+    const balance = bank ? BC.bankDisplayBalance(bank, dailyReport) : 0;
+    const plan = window.withdrawPayPlan(parseNum(tr.dataset.pendingAmount || 0), transferFee, balance);
+    const short = Boolean(bank) && !plan.enough;
+    const sym = dashCurrencySymbol();
+    const html = `<span>实际转出</span> <b translate="no">${esc(sym + fmt(plan.total))}</b>`
+      + (plan.fee ? ` <span class="pend-pay-fee">（<span>含手续费</span> <span translate="no">${esc(sym + fmt(plan.fee))}</span>）</span>` : "")
+      + (short ? `<div class="pend-pay-short"><span>余额不够</span> <span translate="no">${esc(tabLabel(bank))} ${esc(fmt(balance))}</span> · <span>先审批充值或调钱进来</span></div>` : "");
+    if (note.dataset.html !== html) {
+      note.innerHTML = html;
+      note.dataset.html = html;
+    }
+    note.classList.toggle("is-short", short);
+    const approve = tr.querySelector(".pend-approve");
+    if (approve && !tr.classList.contains("pend-row-gone")) {
+      approve.disabled = short;
+      approve.title = short ? "余额不够付这笔提现（含手续费）" : "";
+    }
+  }
+  // 余额 / 手续费变了：就地换提现下拉的选项文字，选中的户保留；正拿在手里（聚焦）的不碰。
+  // 只换余额文字、不改选择，所以员工动过的行也换（和充值下拉不同：那边会改预选）。
+  function refreshWithdrawBankSelect(tr) {
+    const sel = tr?.querySelector("select.pend-bank-withdraw");
+    if (!sel || tr.classList.contains("pend-row-gone")) return;
+    if (sel !== document.activeElement) {
+      const value = sel.value;
+      const html = withdrawBankOptionsHtml(parseNum(tr.dataset.pendingAmount || 0), value);
+      // 和充值下拉一样按 dataset 比，别比 innerHTML（selected 会被序列化成 selected=""）。
+      if (sel.dataset.optionsHtml !== html) {
+        sel.innerHTML = html;
+        sel.value = value;
+        sel.dataset.optionsHtml = html;
+      }
+    }
+    updateWithdrawPayGate(tr);
+  }
+  function refreshWithdrawBankSelects() {
+    document.querySelectorAll("#pending-tx-rows tr[data-tx-type='WITHDRAW']").forEach(refreshWithdrawBankSelect);
+  }
+
   // ---- 实时收款银行（server/lib/bankLiveReceiving.js）---------------------------
   // 页面顶上的银行列表里逐行勾，最多 3 个「现在正在收款的户」（2026-11-09 起取代「使用中」）。充值单的 BANK 下拉只列它们，末尾留
   // 「其他渠道…」：客户转进了非实时的户（比如还在用旧户）时，选它就展开完整列表——不留退路
@@ -1696,6 +1756,8 @@
   let pendingTxAll = [];
   let pendingTxView = [];
   let pendingTxShown = 0;
+  // 每笔转账手续费（公司设置，GET /pending-tx 带回来）。提现行「实际转出 = 金额 + 手续费」与余额够不够都用它。
+  let transferFee = 0;
   // 拆分调钱 · 分批付（CONTEXT.md「拆分调钱」）：付过一部分的单只剩「拆分」，金额格下面显示已付 / 还差，
   // 入账时间默认现在（补付记在付钱那天），「跳过」换成「按已付结单」。
   function pendingPaidOf(r) {
@@ -2032,7 +2094,8 @@
            <div class="pend-help-summary" hidden role="status" aria-label="调钱方向和状态"><strong>IN</strong><span translate="no">${esc(statusLabel("withdraw") || "WITHDRAW")}</span></div>`
         : `<select class="pend-mode"><option value="bank">本户</option><option value="redeposit">REDEP</option></select>`}</td>
       <td>${isWd
-         ? `<select class="pend-bank">${pendingBankOptionsHtml()}</select>
+         ? `<select class="pend-bank pend-bank-withdraw">${withdrawBankOptionsHtml(remaining)}</select>
+           <div class="pend-pay-note" role="status" aria-live="polite"></div>
            <input class="pend-cstatus" list="cstatus-datalist" data-cstatus-pick aria-label="调钱 C STATUS" placeholder="C STATUS / multiple ok" hidden>
            <div class="pend-split-panel" hidden>
              <div class="pend-split-summary"><span>已分配 <b class="pend-split-total">0.00</b> / ${esc(fmt(remaining))}</span><span class="pend-split-remaining">剩余 ${esc(fmt(remaining))}</span></div>
@@ -2073,6 +2136,8 @@
     });
     // 换了收款户口：重新比 OCR 读出的收款账号。
     tr.querySelector("select.pend-bank-deposit")?.addEventListener("change", () => renderPendingRefNote(tr));
+    // 提现换了付款户口：重算「实际转出」与余额够不够。
+    tr.querySelector("select.pend-bank-withdraw")?.addEventListener("change", () => updateWithdrawPayGate(tr));
     // 充值单选「其他渠道…」：这一行的下拉展开成完整列表（只这一行），让人重新选。
     const depositBank = tr.querySelector("select.pend-bank-deposit");
     depositBank?.addEventListener("change", () => {
@@ -2129,6 +2194,8 @@
         if (approve) approve.disabled = false;
         updateDepositSlipGate(tr);
       }
+      // 本户模式才有「实际转出」；切到调钱 / 拆分 / REDEP 时收起（拆分的按钮由拆分面板管）。
+      updateWithdrawPayGate(tr);
     };
     mode?.addEventListener("change", syncHelp);
     tr.querySelector(".pend-split-add")?.addEventListener("click", () => {
@@ -2261,6 +2328,7 @@
         // OCR 读出了收款账号：没动过的充值行跟着预选（规则见 depositBankOptionsHtml）。要在画提示之前，
         // 「收款户不符 / 与单据一致」看的是换完之后选中的户。
         refreshDepositBankSelect(row);
+        refreshWithdrawBankSelect(row);
         // 单据 REF：OCR 后台填了建议值 / 别的标签页改过，员工没动过 REF 框（值还是上次存下的）就跟着换——
         // 行里别的格动过（data-dirty）不算，那和 REF 无关。提示每轮按服务端重画。
         const refInput = row.querySelector(".pend-ref-input");
@@ -2299,6 +2367,7 @@
       setPendingTabCounts(txRows.length);
       switchPendingTab("tx", { silent: true });
       pendingTxAll = txRows;
+      transferFee = Number(tx.transfer_fee || 0);
       syncPendingTx();
     });
   }
@@ -3091,7 +3160,10 @@
       }).catch((err) => {
         approveBtn.disabled = false;
         if (mode === "split") updatePendingSplitState(tr);
-        else updateDepositSlipGate(tr);
+        else {
+          updateDepositSlipGate(tr);
+          updateWithdrawPayGate(tr);
+        }
         // REF / 单据被拦（重复、格式、缺单据）：原因也挂在 REF 框下面，toast 一闪就没了。
         if (refInput && /REF|单据/.test(err.message || "")) renderPendingRefNote(tr, pendingRowData(tr), err.message);
         showToast(err.message || "审批失败", { tone: "error" });

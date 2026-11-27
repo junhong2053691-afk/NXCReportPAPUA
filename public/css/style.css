@@ -3151,6 +3151,17 @@ input[data-cstatus-pick][data-cstatus-desktop] {
 #bk-intake .pend-split-columns[hidden] { display: none; }
 /* 桌面上拆分面板很窄，「C STATUS」放不下第一列，会和 AMT 叠在一起：截断而不是溢出 */
 #bk-intake .pend-split-columns > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 提现「本户」：实际转出（含手续费）与余额不够的提示（CONTEXT.md「半自动提现」） */
+#bk-intake .pend-pay-note {
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: var(--text-2xs);
+  white-space: normal;
+  font-variant-numeric: tabular-nums;
+}
+#bk-intake .pend-pay-note b { color: var(--text); }
+#bk-intake .pend-pay-note.is-short,
+#bk-intake .pend-pay-note .pend-pay-short { color: var(--red); font-weight: var(--weight-bold); }
 #bk-intake .pend-paid-note {
   margin-top: 2px;
   color: var(--orange);

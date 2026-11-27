@@ -99,9 +99,10 @@ test("前端：充值单只列实时收款银行，留「其他渠道…」退�
   assert.match(html, /value="12"/);
   assert.match(html, /<option value="__other__">其他渠道…<\/option>$/, "要有「其他渠道…」");
   assert.equal(loadDepositBankOptionsHtml([])(), "FULL_LIST", "一个没勾就是完整列表");
-  // 提现行的本户 BANK 仍走完整列表
+  // 提现行的本户 BANK 仍走完整列表（2026-11-28 起带余额，见 withdrawBankOptionsHtml；不按实时收款过滤、不预选）
   const src = fs.readFileSync(path.join(__dirname, "../../public/js/bank-ledger.js"), "utf8");
-  assert.match(src, /isWd\s*\?\s*`<select class="pend-bank">\$\{pendingBankOptionsHtml\(\)\}<\/select>/);
+  assert.match(src, /isWd\s*\?\s*`<select class="pend-bank pend-bank-withdraw">\$\{withdrawBankOptionsHtml\(remaining\)\}<\/select>/);
+  assert.match(src, /function withdrawBankOptionsHtml\(amount, selected\) \{\s*return window\.bankSelectOptionsHtml\(usableBanks\(\),/);
 });
 
 test("前端：恰好勾 1 户时预选它；勾 2～3 户不预选", () => {

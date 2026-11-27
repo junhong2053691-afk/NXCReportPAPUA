@@ -44,6 +44,7 @@ const {
   reopenPendingForLedger,
   restoreConflictForDeleted,
   ledgerRowsToDelete,
+  feeFor,
   deletedRowsToRestore,
 } = require("../lib/bankApply");
 const {
@@ -386,9 +387,11 @@ router.get("/pending-tx/all-companies", (req, res) => {
 
 router.get("/pending-tx", (req, res) => {
   const cid = companyId(req);
-  const rows = listPendingTx(getDb(), cid);
+  const db = getDb();
+  const rows = listPendingTx(db, cid);
   // ocr_running：接单区据此决定挂不挂「单据识别中…」（services/slipOcr.js）。
-  res.json({ rows, count: rows.length, ocr_running: isSlipOcrRunning() });
+  // transfer_fee：提现行显示「实际转出 = 金额 + 手续费」、余额够不够（CONTEXT.md「半自动提现」）。
+  res.json({ rows, count: rows.length, ocr_running: isSlipOcrRunning(), transfer_fee: feeFor(db, cid) });
 });
 
 // 客户付款单据（lib/pendingReceipt.js）：服务端代取盘方 CDN 上的图。按本公司 + 单号查，
