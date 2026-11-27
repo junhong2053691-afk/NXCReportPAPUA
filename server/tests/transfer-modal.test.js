@@ -31,6 +31,15 @@ test("bank trf：带「从」「到」，C STATUS 清空", () => {
   });
 });
 
+test("手续费勾：其他出账带 bank_fee（默认 true、取消勾就 false）；bank trf / REDEP / 进账不带", () => {
+  const build = loadBuildTransferBody();
+  assert.equal(build(out, form({ status: "cash out" })).bank_fee, true);
+  assert.equal(build(out, form({ status: "cash out", bankFee: false })).bank_fee, false);
+  assert.equal("bank_fee" in build(out, form()), false, "bank trf 一律扣，不看勾");
+  assert.equal("bank_fee" in build(out, form({ status: "redeposit" })), false);
+  assert.equal("bank_fee" in build({ direction: "in", magnitudeText: "500" }, form({ status: "cash in" })), false);
+});
+
 test("REF 选填：去掉首尾空格原样发，规范化在服务端", () => {
   assert.equal(loadBuildTransferBody()(out, form({ slipRef: " ft-0001 " })).slip_ref, "ft-0001");
   assert.equal(loadBuildTransferBody()(out, form({ status: "cash out" })).slip_ref, "");

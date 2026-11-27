@@ -1447,10 +1447,12 @@ function insertInternalTransferPair(db, companyId, { from, to, amount, entryTime
     ...mapAmountFields("in", "bank transfer", amount),
     bank_acc: bankAccLabel(to),
   });
-  return { out, inbound, groupId };
+  // 互转也是一笔银行转账：手续费记在「从」户（CONTEXT.md「提现 / 转账手续费」）。
+  const fee = insertTransferFee(db, companyId, out);
+  return { out, inbound, fee, groupId };
 }
 function internalPairRefs(pair) {
-  return [...ledgerRefs(pair.out), ...ledgerRefs(pair.inbound)];
+  return [...ledgerRefs(pair.out), ...ledgerRefs(pair.inbound), ...(pair.fee ? ledgerRefs(pair.fee) : [])];
 }
 
 function submitTransfer(db, fromCompanyId, body, actor) {
@@ -1531,7 +1533,7 @@ function submitTransfer(db, fromCompanyId, body, actor) {
         metadata: { direction, internal: true, from_bank_account_id: bank.id, to_bank_account_id: toBank.id },
         refs: internalPairRefs(pair),
       });
-      return { ledger: pair.out, inbound: pair.inbound, transfer_group_id: pair.groupId, counterparty_required: false };
+      return { ledger: pair.out, inbound: pair.inbound, fee: pair.fee, transfer_group_id: pair.groupId, counterparty_required: false };
     }
 
     const ledger = insertLedger(db, {
@@ -1547,6 +1549,11 @@ function submitTransfer(db, fromCompanyId, body, actor) {
       transfer_group_id: groupId,
       slip_ref: slipRef,
     });
+    // 调钱弹窗的其他出账不一定是银行转账（柜台取现之类），由员工勾「这笔是银行转账」决定，
+    // 默认算（bank_fee 缺省 = true）。没绑户口、进账、REDEP 一律不扣。
+    const fee = direction === "out" && bankId && status !== "redeposit" && body.bank_fee !== false
+      ? insertTransferFee(db, fromCompanyId, ledger)
+      : null;
 
     appendAuditEvent(db, {
       companyId: fromCompanyId,
@@ -1556,12 +1563,18 @@ function submitTransfer(db, fromCompanyId, body, actor) {
       summary: `创建调钱流水 #${ledger.id}`,
       reason: String(body.reason || "").trim(),
       after: pickFields(ledger, LEDGER_FIELDS),
-      metadata: { direction, target_company_id: targetCompany || "", counterparty_required: Boolean(targetCompany) },
-      refs: ledgerRefs(ledger),
+      metadata: {
+        direction,
+        target_company_id: targetCompany || "",
+        counterparty_required: Boolean(targetCompany),
+        bank_fee_ledger_id: fee ? fee.id : 0,
+      },
+      refs: fee ? [...ledgerRefs(ledger), ...ledgerRefs(fee)] : ledgerRefs(ledger),
     });
 
     return {
       ledger,
+      fee,
       transfer_group_id: groupId,
       counterparty_required: Boolean(targetCompany),
     };
@@ -1586,8 +1599,16 @@ function drainBannedAccount(db, companyId, bankId, body, actor) {
   const amount = Number.isFinite(amountNumber) ? Math.round(amountNumber * 100) / 100 : 0;
   if (!(amount > 0)) throw Object.assign(new Error("金额无效"), { status: 400 });
   const balance = balanceFromLedger(db, from.id);
-  if (Math.round(amount * 100) > Math.round(balance * 100)) {
-    throw Object.assign(new Error(`转出金额不能超过户口余额 ${balance.toFixed(2)}`), { status: 400 });
+  // 转出也是一笔银行转账，要扣手续费：金额 + 手续费 ≤ 余额。全部转走 = 填「余额 − 手续费」，户口刚好归零。
+  const feeCents = cents(feeFor(db, companyId));
+  if (Math.round(amount * 100) + feeCents > Math.round(balance * 100)) {
+    const max = Math.max(0, Math.round(balance * 100) - feeCents) / 100;
+    throw Object.assign(
+      new Error(feeCents
+        ? `转出金额 + 手续费 ${(feeCents / 100).toFixed(2)} 不能超过户口余额 ${balance.toFixed(2)}（最多转 ${max.toFixed(2)}）`
+        : `转出金额不能超过户口余额 ${balance.toFixed(2)}`),
+      { status: 400 }
+    );
   }
 
   const toBankId = Number(body?.to_bank_account_id || 0);
@@ -1631,6 +1652,8 @@ function drainBannedAccount(db, companyId, bankId, body, actor) {
         remark,
         transfer_group_id: makeTransferGroupId(),
       });
+    // 转回本公司的手续费在 insertInternalTransferPair 里记了；转给别家这里记。
+    const fee = pair ? pair.fee : insertTransferFee(db, companyId, out);
     const inbound = pair ? pair.inbound : null;
     const groupId = out.transfer_group_id;
     appendAuditEvent(db, {
@@ -1648,9 +1671,9 @@ function drainBannedAccount(db, companyId, bankId, body, actor) {
         target_company_id: targetCompany || "",
         counterparty_required: Boolean(targetCompany),
       },
-      refs: pair ? internalPairRefs(pair) : ledgerRefs(out),
+      refs: pair ? internalPairRefs(pair) : [...ledgerRefs(out), ...(fee ? ledgerRefs(fee) : [])],
     });
-    return { ledger: out, inbound, transfer_group_id: groupId, counterparty_required: Boolean(targetCompany) };
+    return { ledger: out, inbound, fee, transfer_group_id: groupId, counterparty_required: Boolean(targetCompany) };
   });
 }
 

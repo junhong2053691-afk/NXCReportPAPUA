@@ -351,6 +351,12 @@ router.delete("/status-options/:value", requireAdmin, (req, res) => {
   res.json({ ok: true });
 });
 
+// 转账手续费（CONTEXT.md「提现 / 转账手续费」）：所有人可读（封禁户转出、调钱弹窗要显示）。
+// 必须注册在 /:id 之前。
+router.get("/transfer-fee", (req, res) => {
+  res.json({ transfer_fee: feeFor(getDb(), companyId(req)) });
+});
+
 router.get("/daily-report", (req, res) => {
   const cid = companyId(req);
   const db = getDb();

@@ -230,7 +230,7 @@ function pageLayout(title, active, body, script) {
 
 // 交易页（/bank-ledger.html）与交易记录页（/bank-transactions.html）共用同一份 bank-ledger.js，
 // 按 .bkv2 的 data-view 分流（2026-11-10 拆页）。两页的版本号必须一起换。
-const BANK_LEDGER_SCRIPTS = ["/js/ledger-bank-pick.js?v=20261128wdgate1", "/js/operation-target.js?v=20261106drill1", "/js/render-gate.js?v=20261106drill1", "/js/pending-filter.js?v=20261123slipref3", "/js/display-format.js?v=20261118papua1", "/js/cstatus-sheet.js?v=20261113dd4", "/js/bank-common.js?v=20261127bankfee1", "/js/split-allocation.js?v=20261128splitfee1", "/js/bank-ledger.js?v=20261128splitfee1"];
+const BANK_LEDGER_SCRIPTS = ["/js/ledger-bank-pick.js?v=20261128wdgate1", "/js/operation-target.js?v=20261106drill1", "/js/render-gate.js?v=20261106drill1", "/js/pending-filter.js?v=20261123slipref3", "/js/display-format.js?v=20261118papua1", "/js/cstatus-sheet.js?v=20261113dd4", "/js/bank-common.js?v=20261127bankfee1", "/js/split-allocation.js?v=20261128splitfee1", "/js/bank-ledger.js?v=20261128trffee1"];
 
 const pageRoutes = {
   "/": pageLayout(
@@ -503,6 +503,7 @@ const pageRoutes = {
 <div class="form-group"><label for="trf-status">STATUS</label><select id="trf-status" disabled aria-describedby="trf-status-hint"><option value="">请先输入金额</option></select><small id="trf-status-hint" class="form-hint">根据金额正负显示可用状态</small></div>
 <div class="form-group" id="trf-bank-group"><label for="trf-bank" id="trf-bank-label">关联 BANK</label><select id="trf-bank"><option value="">— 不关联渠道 —</option></select></div>
 <div class="form-group" id="trf-to-group" hidden><label for="trf-to-bank">到（收款户口）</label><select id="trf-to-bank"></select></div>
+<div class="form-group" id="trf-fee-group" hidden><label class="trf-fee-check"><input type="checkbox" id="trf-bank-fee" checked> <span>这笔是银行转账（扣手续费）</span> <b id="trf-fee-amount" translate="no"></b></label></div>
 <div class="form-group"><label>NAME</label><input id="trf-name" autocomplete="off"></div>
 <div class="form-group" id="trf-cstatus-group"><label>C STATUS (可选)</label>
 <input id="trf-cstatus" list="cstatus-datalist" data-cstatus-pick autocomplete="off" placeholder="使用已关联的 C STATUS"></div>
@@ -653,7 +654,7 @@ const pageRoutes = {
 <p id="adjust-err" class="form-error" role="alert" aria-live="polite"></p>
 <div class="actions"><button class="btn btn-outline btn-sm" id="adjust-cancel" type="button">取消</button><button class="btn btn-success btn-sm" id="adjust-submit" type="button">确认校正</button></div>
 </div></div>`,
-    ["/js/ledger-bank-pick.js?v=20261128wdgate1", "/js/operation-target.js?v=20261106drill1", "/js/render-gate.js?v=20261106drill1", "/js/display-format.js?v=20261118papua1", "/js/appeal-csv.js?v=20261118branch1", "/js/cstatus-sheet.js?v=20261113dd4", "/js/bank-common.js?v=20261127bankfee1", "/js/bank-channels.js?v=20261123cstatus1"]
+    ["/js/ledger-bank-pick.js?v=20261128wdgate1", "/js/operation-target.js?v=20261106drill1", "/js/render-gate.js?v=20261106drill1", "/js/display-format.js?v=20261118papua1", "/js/appeal-csv.js?v=20261118branch1", "/js/cstatus-sheet.js?v=20261113dd4", "/js/bank-common.js?v=20261127bankfee1", "/js/bank-channels.js?v=20261128trffee1"]
   ),
   "/audit-history.html": pageLayout(
     "\u64cd\u4f5c\u5386\u53f2",
@@ -762,7 +763,7 @@ const globalFeedbackHtml = '<div class="app-toast-stack" id="app-toast-stack" ar
 // i18n.js holds the dictionary + translation engine. It is injected into <head> (ahead of the
 // render-blocking stylesheet) so the first paint is already in the saved language, instead of
 // painting Chinese and rewriting it after the two vendored scripts at the end of <body> load.
-const i18nHeadHtml = '<script src="/js/i18n.js?v=20261128splitfee1"></script>';
+const i18nHeadHtml = '<script src="/js/i18n.js?v=20261128trffee1"></script>';
 // One full translation pass at the end of <body>, where the whole document
 // exists but the two vendored scripts below have not been fetched yet. Anything
 // painted while they load is already in the right language. Must come after
@@ -774,7 +775,7 @@ for (const route of Object.keys(pageRoutes)) {
     .replace('<link rel="stylesheet" href="/css/style.css?v=20260812transferfix1">', i18nHeadHtml + '<link rel="stylesheet" href="/css/style.css?v=20260812transferfix1">')
     .replace('<div class="company-bar glass-control" id="company-bar">', '<div class="company-bar glass-control" id="company-bar">' + companyCompactEntryHtml)
     .replace('<script src="/vendor/lucide-1.65.0.min.js"></script>', globalFeedbackHtml + i18nBootHtml + '<script src="/vendor/lucide-1.65.0.min.js"></script>')
-    .replace('/css/style.css?v=20260812transferfix1', '/css/style.css?v=20261128wdgate1')
+    .replace('/css/style.css?v=20260812transferfix1', '/css/style.css?v=20261128trffee1')
     .replace('/js/customer-detail.js?v=20260731bankfix4', '/js/customer-detail.js?v=20261109mtd1')
     .replace('/css/style.css?v=20260802topbarflow1', '/css/style.css?v=20261001archive1')
     .replace('/js/app.js?v=20260802platformsound3', '/js/app.js?v=20261118branch1');

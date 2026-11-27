@@ -1471,6 +1471,7 @@ const WITHDRAW_FEE_EN = {
   "余额不够付这笔提现（含手续费）": "Not enough balance for this withdrawal (incl. fee)",
   "余额不够付（含手续费），先审批充值或调钱进来": "Not enough balance (incl. fees). Approve a deposit or move money in first",
   "余额不够付，先审批充值或调钱进来": "Not enough balance. Approve a deposit or move money in first",
+  "这笔是银行转账（扣手续费）": "This is a bank transfer (charge the fee)",
 };
 Object.assign(I18N.zh, Object.fromEntries(Object.keys(WITHDRAW_FEE_EN).map((k) => [k, k])));
 Object.assign(I18N.en, WITHDRAW_FEE_EN);

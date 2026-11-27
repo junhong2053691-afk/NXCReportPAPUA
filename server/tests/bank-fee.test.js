@@ -11,7 +11,9 @@ const assert = require("node:assert");
 
 const { ensureAuditSchema } = require("../lib/auditLog");
 const { computeBankDailyReport, refreshBankBalance } = require("../lib/bankReport");
-const { approvePendingTx, prepareApproval, ledgerRowsToDelete, feeFor } = require("../lib/bankApply");
+const {
+  approvePendingTx, prepareApproval, ledgerRowsToDelete, feeFor, submitTransfer, drainBannedAccount,
+} = require("../lib/bankApply");
 const { bankDatabase, addCompany, addAccount, addLedger, accountRow } = require("./bank-fixture");
 
 const DAY = "2026-10-01";
@@ -282,6 +284,68 @@ test("拆分：只有协助方行不看我方余额", () => {
   pendingTx(db, "s3", "WITHDRAW", 100);
   approvePendingTx(db, "alpha", "s3", { mode: "help_split", splits: [{ c_status: "OTHER", amount: 100 }] }, actor);
   assert.ok(!ledgerFor(db).some((r) => r.status === "bank fee"));
+});
+
+// ---- ticket 04：两户互转 / 封禁户转出 / 调钱弹窗 ---------------------------------------
+
+test("两户互转 100：手续费记在「从」户，「到」户收足 100；三行一起删", () => {
+  const { db, bank } = setup();
+  const to = addAccount(db, { bank_branch: "KINA12" });
+  const { ledger, inbound, fee } = submitTransfer(db, "alpha", {
+    direction: "out", status: "bank trf", amount: "100", bank_account_id: bank, to_bank_account_id: to,
+  }, actor);
+  assert.strictEqual(fee.status, "bank fee");
+  assert.strictEqual(fee.bank_account_id, bank);
+  assert.strictEqual(fee.fee_of_id, ledger.id);
+  assert.strictEqual(fee.transfer_group_id, ledger.transfer_group_id);
+  assert.strictEqual(round2(accountRow(db, bank).balance), 899.5);
+  assert.strictEqual(round2(accountRow(db, to).balance), 100);
+
+  const want = [ledger.id, inbound.id, fee.id].sort();
+  assert.deepStrictEqual(ledgerRowsToDelete(db, "alpha", inbound).map((r) => r.id).sort(), want);
+  assert.deepStrictEqual(ledgerRowsToDelete(db, "alpha", fee).map((r) => r.id).sort(), want);
+});
+
+test("调钱弹窗其他出账：默认扣；bank_fee:false 不扣；没绑户口 / 进账 / REDEP 不扣", () => {
+  const { db, bank } = setup();
+  const send = (extra) => submitTransfer(db, "alpha", { direction: "out", status: "cash out", amount: "10", bank_account_id: bank, ...extra }, actor);
+  assert.ok(send({}).fee, "默认算银行转账");
+  assert.strictEqual(send({ bank_fee: false }).fee, null);
+  assert.strictEqual(send({ bank_account_id: null }).fee, null);
+  assert.strictEqual(send({ status: "redeposit" }).fee, null);
+  assert.strictEqual(submitTransfer(db, "alpha", { direction: "in", status: "cash in", amount: "10", bank_account_id: bank }, actor).fee, null);
+
+  const { ledger, fee } = send({});
+  assert.deepStrictEqual(ledgerRowsToDelete(db, "alpha", ledger).map((r) => r.id).sort(), [ledger.id, fee.id].sort());
+});
+
+test("封禁户转出：余额 300 → 最多转 299.50，转完归零；转 300 拒绝；余额 ≤ 手续费拒绝", () => {
+  const { db, bank } = setup();
+  const banned = addAccount(db, { bank_branch: "ANZ55", lifecycle_status: "banned", active: 0 });
+  addLedger(db, banned, 300, "2026-09-30", { status: "cash in" });
+  refreshBankBalance(db, banned);
+
+  assert.throws(() => drainBannedAccount(db, "alpha", banned, { amount: 300, to_bank_account_id: bank }, actor),
+    (e) => e.status === 400 && /299\.50/.test(e.message));
+  const { ledger, inbound, fee } = drainBannedAccount(db, "alpha", banned, { amount: 299.5, to_bank_account_id: bank }, actor);
+  assert.strictEqual(round2(ledger.help_amount), 299.5);
+  assert.strictEqual(round2(inbound.trf_amount), 299.5);
+  assert.strictEqual(fee.bank_account_id, banned);
+  assert.strictEqual(round2(accountRow(db, banned).balance), 0, "转完刚好归零，不卡归档");
+
+  const tiny = addAccount(db, { bank_branch: "ANZ56", lifecycle_status: "banned", active: 0 });
+  addLedger(db, tiny, 0.4, "2026-09-30", { status: "cash in" });
+  assert.throws(() => drainBannedAccount(db, "alpha", tiny, { amount: 0.1, c_status: "OTHER" }, actor), (e) => e.status === 400);
+});
+
+test("封禁户转给别家：cash out + 手续费，都记在封禁户", () => {
+  const { db } = setup();
+  const banned = addAccount(db, { bank_branch: "ANZ57", lifecycle_status: "banned", active: 0 });
+  addLedger(db, banned, 100, "2026-09-30", { status: "cash in" });
+  const { ledger, fee } = drainBannedAccount(db, "alpha", banned, { amount: 99.5, c_status: "OTHER" }, actor);
+  assert.strictEqual(ledger.status, "cash out");
+  assert.strictEqual(fee.fee_of_id, ledger.id);
+  assert.strictEqual(round2(accountRow(db, banned).balance), 0);
 });
 
 test("前端 withdrawPayPlan 与服务端同一判法：余额 ≥ 金额 + 手续费才够", () => {

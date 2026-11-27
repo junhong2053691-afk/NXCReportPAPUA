@@ -3151,6 +3151,15 @@ input[data-cstatus-pick][data-cstatus-desktop] {
 #bk-intake .pend-split-columns[hidden] { display: none; }
 /* 桌面上拆分面板很窄，「C STATUS」放不下第一列，会和 AMT 叠在一起：截断而不是溢出 */
 #bk-intake .pend-split-columns > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 调钱弹窗「这笔是银行转账（扣手续费）」 */
+.trf-fee-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: var(--weight-normal, 400);
+  cursor: pointer;
+}
+.trf-fee-check b { font-variant-numeric: tabular-nums; }
 /* 提现「本户」：实际转出（含手续费）与余额不够的提示（CONTEXT.md「半自动提现」） */
 #bk-intake .pend-pay-note {
   margin-top: 2px;

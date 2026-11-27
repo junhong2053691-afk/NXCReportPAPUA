@@ -2493,6 +2493,8 @@
       slip_ref: String(form.slipRef || "").trim(),
     };
     if (internal) body.to_bank_account_id = Number(form.toBankId || 0) || null;
+    // 其他出账要不要扣手续费由「这笔是银行转账」那个勾决定（默认勾上）；bank trf 一律扣、REDEP 不绑银行，都不带。
+    if (!internal && !redeposit && parsed.direction === "out") body.bank_fee = form.bankFee !== false;
     return body;
   }
 
@@ -2593,6 +2595,19 @@
     const csGroup = document.getElementById("trf-cstatus-group");
     if (csGroup) csGroup.hidden = internal;
     if (internal) fillTransferToBank();
+    syncTransferFeeCheck();
+  }
+  // 「这笔是银行转账（扣手续费）」：只在出账、绑了户口、不是 bank trf（一律扣）/ REDEP（不绑银行）、手续费 > 0 时出现。
+  function syncTransferFeeCheck() {
+    const group = document.getElementById("trf-fee-group");
+    if (!group) return;
+    const status = document.getElementById("trf-status")?.value || "";
+    const bankId = document.getElementById("trf-bank")?.value || "";
+    const show = trfDirection === "out" && Boolean(bankId) && transferFee > 0
+      && status !== INTERNAL_TRANSFER_STATUS && status !== "redeposit";
+    group.hidden = !show;
+    const amount = document.getElementById("trf-fee-amount");
+    if (amount) amount.textContent = transferFee > 0 ? dashCurrencySymbol() + fmt(transferFee) : "";
   }
 
   function syncTransferFormForAmount() {
@@ -2625,6 +2640,12 @@
     setVal("trf-remark", "");
     setVal("trf-ref", "");
     setVal("trf-cstatus", "");
+    const feeCheck = document.getElementById("trf-bank-fee");
+    if (feeCheck) feeCheck.checked = true;
+    // 交易记录页不跑接单区，手续费单独拉一次。
+    api("/api/banks/transfer-fee", { bg: true })
+      .then((d) => { transferFee = Number(d?.transfer_fee || 0); syncTransferFeeCheck(); })
+      .catch(() => {});
     const toSel = document.getElementById("trf-to-bank");
     if (toSel) toSel.innerHTML = "";
     const err = document.getElementById("trf-err");
@@ -3199,6 +3220,7 @@
         name: g("trf-name")?.value || "",
         remark: g("trf-remark")?.value || "",
         slipRef: g("trf-ref")?.value || "",
+        bankFee: g("trf-fee-group")?.hidden ? true : Boolean(g("trf-bank-fee")?.checked),
       });
       if ("to_bank_account_id" in body && (!body.bank_account_id || !body.to_bank_account_id)) {
         if (err) err.textContent = body.bank_account_id ? "请选择收款户口（到）" : "请选择转出户口（从）";

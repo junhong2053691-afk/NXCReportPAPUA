@@ -699,8 +699,16 @@
     g("drain-mode").value = "bank";
     g("drain-bank").innerHTML = window.bankSelectOptionsHtml(usableBanks(), tabLabel);
     g("drain-cstatus").value = "";
-    g("drain-amount").value = balance > 0 ? balance.toFixed(2) : "";
-    g("drain-amount-hint").textContent = `BAL ${fmt(balance)}`;
+    // 转出也扣手续费（CONTEXT.md「提现 / 转账手续费」）：默认填「余额 − 手续费」，转完户口刚好归零。
+    const fill = (fee) => {
+      const max = Math.max(0, Math.round(balance * 100) - Math.round(fee * 100)) / 100;
+      g("drain-amount").value = max > 0 ? max.toFixed(2) : "";
+      g("drain-amount-hint").textContent = fee > 0 ? `BAL ${fmt(balance)} · FEE ${fmt(fee)}` : `BAL ${fmt(balance)}`;
+    };
+    fill(0);
+    api("/api/banks/transfer-fee", { bg: true })
+      .then((d) => { if (drainBankId === bank.id) fill(Number(d?.transfer_fee || 0)); })
+      .catch(() => {});
     g("drain-remark").value = "";
     g("drain-err").textContent = "";
     syncDrainMode();
