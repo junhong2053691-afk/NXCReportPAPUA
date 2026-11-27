@@ -38,8 +38,25 @@
       renderCStatus();
     });
   }
+  // 转账手续费（CONTEXT.md「提现 / 转账手续费」）：每家公司一个数，0 = 不记。
+  function loadTransferFee() {
+    return api("/api/banks/transfer-fee", { bg: true }).then((d) => {
+      const input = document.getElementById("fee-amount");
+      if (input && document.activeElement !== input) input.value = Number(d.transfer_fee || 0).toFixed(2);
+    });
+  }
+  function saveTransferFee() {
+    const input = document.getElementById("fee-amount");
+    const value = String(input?.value || "").replace(/,/g, "").trim();
+    return api("/api/banks/transfer-fee", { method: "PUT", body: JSON.stringify({ transfer_fee: value }) })
+      .then((d) => {
+        if (input) input.value = Number(d.transfer_fee || 0).toFixed(2);
+        toast("已保存");
+      })
+      .catch((e) => toast(e.message || "保存失败", "error"));
+  }
   function reloadAll() {
-    return Promise.all([loadStatus(), loadCStatus()]);
+    return Promise.all([loadStatus(), loadCStatus(), loadTransferFee()]);
   }
 
   function renderStatus() {
@@ -73,6 +90,10 @@
   }
 
   function bind() {
+    document.getElementById("fee-save")?.addEventListener("click", saveTransferFee);
+    document.getElementById("fee-amount")?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") saveTransferFee();
+    });
     document.getElementById("status-add")?.addEventListener("click", () => {
       const title = document.getElementById("status-title")?.value.trim() || "";
       const value = slugStatus(document.getElementById("status-value")?.value || title);

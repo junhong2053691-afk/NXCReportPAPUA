@@ -370,6 +370,14 @@ const pageRoutes = {
     `<div class="page-toolbar"><h1>\u652f\u4ed8\u8bbe\u7f6e</h1><a class="btn btn-outline btn-sm" href="/bank-ledger.html">\u8fd4\u56de\u4ea4\u6613</a></div>
 <div class="settings-grid bank-settings-grid">
 <section class="data-panel">
+<h2>转账手续费</h2>
+<p class="modal-note">我方户口每转出一笔（付提现、拆分自付、两户互转、封禁户转出、勾了「银行转账」的调钱出账），系统自动多记一条 BANK FEE 流水。0 = 不记。改了只管以后的转账，已经记过的不重算。</p>
+<div class="settings-inline-form">
+<div class="form-group"><label for="fee-amount">每笔手续费</label><input id="fee-amount" inputmode="decimal" autocomplete="off" translate="no"></div>
+<button type="button" class="btn btn-success btn-sm" id="fee-save">保存</button>
+</div>
+</section>
+<section class="data-panel">
 <h2>STATUS</h2>
 <div class="settings-inline-form">
 <div class="form-group"><label>Title</label><input id="status-title" placeholder="10. NEW STATUS"></div>
@@ -389,7 +397,7 @@ const pageRoutes = {
 <div class="table-wrap data-surface"><table class="bank-table m-cards m-cstatus"><thead><tr><th>NAME</th><th>COMPANY</th><th>对平</th><th></th></tr></thead><tbody id="cstatus-rows"></tbody></table></div>
 </section>
 </div>`,
-    "/js/bank-settings.js?v=20261001reconcile1"
+    "/js/bank-settings.js?v=20261128bankfee1"
   ),
   "/telegram-settings.html": pageLayout(
     "Telegram 设置",
@@ -710,8 +718,8 @@ const pageRoutes = {
 <button type="button" class="btn btn-outline btn-sm" id="mr-csv"><i data-lucide="download"></i>下载 CSV</button>
 </div>
 <p class="panel-note page-hint" id="mr-hint" hidden>点击月份查看当月每日明细</p>
-<div class="table-wrap data-surface"><table class="monthly-table" id="mr-table" data-m="title:1 metric:2,4 native:tr[data-month]"><thead><tr><th id="mr-first-col">日期</th><th>DEP</th><th>WD</th><th>WIN/LOSE</th><th>WIN RATE</th><th>UNCLAIM</th><th>WRONG</th><th>EXPENSES</th><th>EXCHANGE</th><th>DEP单</th><th>WD单</th><th>总单</th><th>UNIQUE CUST</th></tr></thead><tbody id="mr-rows"></tbody><tfoot id="mr-total"></tfoot></table></div>`,
-    "/js/monthly-report.js?v=20261112exchange1"
+<div class="table-wrap data-surface"><table class="monthly-table" id="mr-table" data-m="title:1 metric:2,4 native:tr[data-month]"><thead><tr><th id="mr-first-col">日期</th><th>DEP</th><th>WD</th><th>WIN/LOSE</th><th>WIN RATE</th><th>UNCLAIM</th><th>WRONG</th><th>EXPENSES</th><th>EXCHANGE</th><th>BANK FEE</th><th>DEP单</th><th>WD单</th><th>总单</th><th>UNIQUE CUST</th></tr></thead><tbody id="mr-rows"></tbody><tfoot id="mr-total"></tfoot></table></div>`,
+    "/js/monthly-report.js?v=20261128bankfee1"
   ),
   "/company-expenses.html": pageLayout(
     "COMPANY EXPENSES",
@@ -763,7 +771,7 @@ const globalFeedbackHtml = '<div class="app-toast-stack" id="app-toast-stack" ar
 // i18n.js holds the dictionary + translation engine. It is injected into <head> (ahead of the
 // render-blocking stylesheet) so the first paint is already in the saved language, instead of
 // painting Chinese and rewriting it after the two vendored scripts at the end of <body> load.
-const i18nHeadHtml = '<script src="/js/i18n.js?v=20261128feerow1"></script>';
+const i18nHeadHtml = '<script src="/js/i18n.js?v=20261128feeset1"></script>';
 // One full translation pass at the end of <body>, where the whole document
 // exists but the two vendored scripts below have not been fetched yet. Anything
 // painted while they load is already in the right language. Must come after

@@ -34,11 +34,13 @@ function seed() {
   ).run(bankA);
 }
 
+// 默认 operator；请求头 x-test-role: admin 时扮 admin（只给手续费设置那条用）。
 function startServer() {
   const app = express();
   app.use(express.json());
   app.use((req, res, next) => {
-    req.session = { user: { id: 1, username: "ops", name: "Ops", role: "operator" }, companyId: "alpha" };
+    const role = req.get("x-test-role") === "admin" ? "admin" : "operator";
+    req.session = { user: { id: 1, username: "ops", name: "Ops", role }, companyId: "alpha" };
     req.companyId = "alpha";
     next();
   });
@@ -63,10 +65,10 @@ test.after(() => {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
-const call = async (method, url, body) => {
+const call = async (method, url, body, role = "") => {
   const res = await fetch(base + url, {
     method,
-    headers: { "content-type": "application/json" },
+    headers: { "content-type": "application/json", ...(role ? { "x-test-role": role } : {}) },
     body: body ? JSON.stringify(body) : undefined,
   });
   return { status: res.status, body: await res.json().catch(() => ({})) };
@@ -160,6 +162,31 @@ test("恢复时提现原 id 被占：换新 id，手续费照样重新指向", a
   assert.notEqual(newId, current);
   assert.equal(feeOf(newId)?.bank_account_id, bankA);
   assert.equal(feeOf(current), undefined, "不能指向占位的那一行");
+});
+
+test("手续费设置：operator 403；admin 改 0.8 之后记 0.80、旧的不重算；0 = 不记；非法值 400；写审计", async () => {
+  assert.equal((await call("PUT", "/api/banks/transfer-fee", { transfer_fee: "0.8" })).status, 403);
+  for (const bad of ["-1", "101", "abc", "0.123", ""]) {
+    assert.equal((await call("PUT", "/api/banks/transfer-fee", { transfer_fee: bad }, "admin")).status, 400, bad);
+  }
+  const ok = await call("PUT", "/api/banks/transfer-fee", { transfer_fee: "0.8" }, "admin");
+  assert.deepEqual(ok.body, { transfer_fee: 0.8 });
+  const audit = db().prepare("SELECT * FROM audit_events WHERE action = 'company.transfer_fee' ORDER BY id DESC").get();
+  assert.ok(audit && /0\.50 → 0\.80/.test(audit.summary));
+
+  const before = db().prepare("SELECT COUNT(*) AS n FROM bank_ledger WHERE status = 'bank fee' AND amount_out = 0.5").get().n;
+  const cashOut = await call("POST", "/api/banks/ledger/transfer", {
+    direction: "out", status: "cash out", amount: "5", bank_account_id: bankA, entry_time: "2026-11-27 14:00:00",
+  });
+  assert.equal(feeOf(cashOut.body.ledger.id).amount_out, 0.8);
+  assert.equal(db().prepare("SELECT COUNT(*) AS n FROM bank_ledger WHERE status = 'bank fee' AND amount_out = 0.5").get().n, before);
+
+  await call("PUT", "/api/banks/transfer-fee", { transfer_fee: "0" }, "admin");
+  const free = await call("POST", "/api/banks/ledger/transfer", {
+    direction: "out", status: "cash out", amount: "5", bank_account_id: bankA, entry_time: "2026-11-27 14:01:00",
+  });
+  assert.equal(feeOf(free.body.ledger.id), undefined);
+  await call("PUT", "/api/banks/transfer-fee", { transfer_fee: "0.5" }, "admin");
 });
 
 test("两户互转：删一条三行一起删；恢复一条三行一起回来", async () => {

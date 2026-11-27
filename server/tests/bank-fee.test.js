@@ -348,6 +348,26 @@ test("封禁户转给别家：cash out + 手续费，都记在封禁户", () => 
   assert.strictEqual(round2(accountRow(db, banned).balance), 0);
 });
 
+// ---- ticket 06：月报 BANK FEE ----------------------------------------------------------
+
+test("月报：BANK FEE 列 = 当月手续费合计（正数）；不进 WIN/LOSE、总单；年视图月行 = 当月合计", () => {
+  const { computeMonthlyReport, computeYearlyReport } = require("../lib/monthlyReport");
+  const { db, bank } = setup();
+  ["w20", "w21", "w22"].forEach((tx) => {
+    pendingTx(db, tx, "WITHDRAW", 10);
+    approvePendingTx(db, "alpha", tx, { mode: "bank", bank_account_id: bank }, actor);
+  });
+  const month = computeMonthlyReport(db, "alpha", { month: "2026-10", today: "2026-10-31" });
+  const day = month.days.find((d) => d.date === DAY);
+  assert.strictEqual(day.bankFee, 1.5);
+  assert.strictEqual(month.total.bankFee, 1.5);
+  assert.strictEqual(day.wd, 30);
+  assert.strictEqual(day.winLose, -30, "WIN/LOSE 不扣手续费");
+  assert.strictEqual(day.totalCount, 3, "总单 = DEP单 + WD单，手续费不算");
+  const year = computeYearlyReport(db, "alpha", { year: "2026", today: "2026-12-31" });
+  assert.strictEqual(year.months[9].bankFee, 1.5);
+});
+
 test("前端 withdrawPayPlan 与服务端同一判法：余额 ≥ 金额 + 手续费才够", () => {
   const { withdrawPayPlan, withdrawBankLabel } = require("../../public/js/ledger-bank-pick");
   assert.deepStrictEqual(withdrawPayPlan(100, 0.5, 100.5), { total: 100.5, fee: 0.5, enough: true });

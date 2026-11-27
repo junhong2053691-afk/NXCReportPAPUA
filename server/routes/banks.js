@@ -364,6 +364,37 @@ router.get("/transfer-fee", (req, res) => {
   res.json({ transfer_fee: feeFor(getDb(), companyId(req)) });
 });
 
+// 只有 admin 能改（支付设置页）。0 ≤ 值 ≤ 100、最多两位小数；0 = 这家不记手续费。
+// 只管以后的转账：已入账的手续费行不重算。写审计 company.transfer_fee。
+router.put("/transfer-fee", requireAdmin, (req, res) => {
+  const cid = companyId(req);
+  const raw = String((req.body || {}).transfer_fee ?? "").replace(/,/g, "").trim();
+  const value = Number(raw);
+  if (!raw || !Number.isFinite(value) || value < 0 || value > 100 || Math.round(value * 100) !== value * 100) {
+    return res.status(400).json({ error: "手续费要是 0 到 100 之间的数，最多两位小数" });
+  }
+  const db = getDb();
+  const company = db.prepare("SELECT id FROM companies WHERE id = ?").get(cid);
+  if (!company) return res.status(404).json({ error: "公司不存在" });
+  const before = feeFor(db, cid);
+  runAtomic(db, () => {
+    db.prepare("UPDATE companies SET transfer_fee = ? WHERE id = ?").run(value, cid);
+    if (Math.round(before * 100) !== Math.round(value * 100)) {
+      appendAuditEvent(db, {
+        companyId: cid,
+        action: "company.transfer_fee",
+        source: "user",
+        actor: actorFromRequest(req),
+        summary: `转账手续费 ${before.toFixed(2)} → ${value.toFixed(2)}`,
+        before: { transfer_fee: before },
+        after: { transfer_fee: value },
+        refs: [],
+      });
+    }
+  });
+  res.json({ transfer_fee: feeFor(db, cid) });
+});
+
 router.get("/daily-report", (req, res) => {
   const cid = companyId(req);
   const db = getDb();

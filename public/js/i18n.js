@@ -1473,6 +1473,10 @@ const WITHDRAW_FEE_EN = {
   "余额不够付，先审批充值或调钱进来": "Not enough balance. Approve a deposit or move money in first",
   "这笔是银行转账（扣手续费）": "This is a bank transfer (charge the fee)",
   "手续费跟着它那笔转账走，不能单独修改或删除": "The fee follows its transfer and can't be edited or deleted on its own",
+  "转账手续费": "Transfer fee",
+  "每笔手续费": "Fee per transfer",
+  "我方户口每转出一笔（付提现、拆分自付、两户互转、封禁户转出、勾了「银行转账」的调钱出账），系统自动多记一条 BANK FEE 流水。0 = 不记。改了只管以后的转账，已经记过的不重算。":
+    "Every transfer out of our accounts (withdrawal payouts, split own-share rows, internal transfers, banned-account payouts, and Transfer outflows marked as bank transfers) automatically adds a BANK FEE entry. 0 = off. Changes only apply to future transfers; fees already recorded are not recalculated.",
 };
 Object.assign(I18N.zh, Object.fromEntries(Object.keys(WITHDRAW_FEE_EN).map((k) => [k, k])));
 Object.assign(I18N.en, WITHDRAW_FEE_EN);
