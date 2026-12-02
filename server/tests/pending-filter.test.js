@@ -41,11 +41,21 @@ test("一批 50 行", () => {
   assert.equal(PENDING_PAGE_SIZE, 50);
 });
 
-test("页面接入：工具栏、显示更多、追加渲染", () => {
+// 2026-12-02 接单区改成左 DEPOSIT / 右 WITHDRAW 两栏（CONTEXT.md「接单区分栏」）：类型下拉删掉，
+// 搜索框挪进标题行、两栏共用，「显示更多」每栏一个。
+test("页面接入：搜索在标题行、两栏各自显示更多、追加渲染", () => {
   const page = fs.readFileSync(path.join(__dirname, "../index.js"), "utf8");
   assert.match(page, /id="pending-search"/);
-  assert.match(page, /id="pending-type"/);
-  assert.match(page, /id="pending-more-btn"/);
+  assert.doesNotMatch(page, /id="pending-type"/, "分栏后类型下拉多余");
+  const head = page.slice(page.indexOf('class="bk-intake-head"'), page.indexOf('id="bk-intake-body"'));
+  assert.match(head, /id="pending-search"/, "搜索框在接单区标题行");
+  const deposit = page.indexOf('class="pending-col" data-type="DEPOSIT"');
+  const withdraw = page.indexOf('class="pending-col" data-type="WITHDRAW"');
+  assert.ok(deposit > 0 && withdraw > deposit, "左 DEPOSIT、右 WITHDRAW");
+  assert.match(page, /class="pending-rows" data-type="DEPOSIT"/);
+  assert.match(page, /class="pending-rows" data-type="WITHDRAW"/);
+  assert.match(page, /pending-more-btn" data-type="DEPOSIT"/);
+  assert.match(page, /pending-more-btn" data-type="WITHDRAW"/);
   const guard = page.indexOf("/js/pending-filter.js");
   assert.ok(guard > 0 && guard < page.indexOf("/js/bank-ledger.js?"));
   const src = fs.readFileSync(path.join(__dirname, "../../public/js/bank-ledger.js"), "utf8");

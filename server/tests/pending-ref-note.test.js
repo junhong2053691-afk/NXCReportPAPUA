@@ -85,7 +85,8 @@ test("报错钉在行上：后台刷新不传 error 时沿用，改 REF / 存成
 });
 
 test("提示条要换行：td 继承了 nowrap，.pend-ref-note 必须改回 normal", () => {
-  const rule = CSS.match(/\.pend-ref-note \{[^}]*\}/)[0];
+  // 认行首那条独立规则：手机卡片那段还有一条只排 grid-area 的 `… .pending-rows .pend-ref-note {}`。
+  const rule = CSS.match(/^\.pend-ref-note \{[^}]*\}/m)[0];
   assert.match(rule, /white-space: normal/);
   assert.match(rule, /min-width: 0/);
 });

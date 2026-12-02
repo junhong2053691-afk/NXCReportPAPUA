@@ -1610,7 +1610,7 @@
     updateWithdrawPayGate(tr);
   }
   function refreshWithdrawBankSelects() {
-    document.querySelectorAll("#pending-tx-rows tr[data-tx-type='WITHDRAW']").forEach(refreshWithdrawBankSelect);
+    document.querySelectorAll("#pending-tx-panel tr[data-tx-type='WITHDRAW']").forEach(refreshWithdrawBankSelect);
   }
 
   // ---- 实时收款银行（server/lib/bankLiveReceiving.js）---------------------------
@@ -1656,7 +1656,7 @@
     sel.dataset.optionsHtml = html;
   }
   function refreshDepositBankSelects() {
-    document.querySelectorAll("#pending-tx-rows tr[data-txid]").forEach((tr) => {
+    document.querySelectorAll("#pending-tx-panel tr[data-txid]").forEach((tr) => {
       refreshDepositBankSelect(tr);
       if (tr.querySelector(".pend-ref-input")) renderPendingRefNote(tr);
     });
@@ -1762,9 +1762,25 @@
   // 待处理平台单：先画一批，「显示更多」往后追加，不重画已有的行（员工填了一半的不丢）。
   // 搜索与类型筛选规则见 pending-filter.js（有测试）。2026-11-06 员工演练：400+ 行一次全画、
   // 没有搜索和分页。
+  // 2026-12-02 起左右两栏（CONTEXT.md「接单区分栏」）：左 DEPOSIT、右 WITHDRAW，每栏各自一份视图、
+  // 各自「显示更多」。别的类型（理论上没有）归到 DEPOSIT 栏，免得一张单哪里都不显示。
+  const PENDING_TYPES = ["DEPOSIT", "WITHDRAW"];
   let pendingTxAll = [];
-  let pendingTxView = [];
-  let pendingTxShown = 0;
+  let pendingTxView = { DEPOSIT: [], WITHDRAW: [] };
+  let pendingTxShown = { DEPOSIT: 0, WITHDRAW: 0 };
+  function pendingColumnOf(r) {
+    return String(r?.tx_type || "").toUpperCase() === "WITHDRAW" ? "WITHDRAW" : "DEPOSIT";
+  }
+  function pendingRowsBody(type) {
+    return document.querySelector(`#pending-tx-panel .pending-rows[data-type="${type}"]`);
+  }
+  function pendingRowsOfType(type) {
+    return pendingTxAll.filter((r) => pendingColumnOf(r) === type);
+  }
+  function pendingViewFor(type) {
+    const q = document.getElementById("pending-search")?.value || "";
+    return window.filterPendingRows(pendingRowsOfType(type), { q });
+  }
   // 每笔转账手续费（公司设置，GET /pending-tx 带回来）。提现行「实际转出 = 金额 + 手续费」与余额够不够都用它。
   let transferFee = 0;
   // 拆分调钱 · 分批付（CONTEXT.md「拆分调钱」）：付过一部分的单只剩「拆分」，金额格下面显示已付 / 还差，
@@ -1882,9 +1898,6 @@
     const hint = r.tx_type === "DEPOSIT" ? "单据 REF" : "回执 REF（选填）";
     // 提示由 bindPendingTxRow 画（要看 BANK 下拉选了哪个户口）。
     return `<label class="pend-ref"><span class="pend-ref-label">REF</span><input class="pend-ref-input mono" type="text" value="${esc(r.slip_ref || "")}" autocomplete="off" spellcheck="false" maxlength="60" placeholder="${hint}" aria-label="${hint}" translate="no"></label><span class="pend-ref-note" role="status" aria-live="polite"></span>`;
-  }
-  function receiptCellHtml(r) {
-    return receiptThumbHtml(r) + pendingRefHtml(r);
   }
   // error 不传就用这一行钉住的那条（tr.dataset.refError）：审批 / 存草稿被拦的原因要一直挂着，
   // 不能被下一轮后台刷新冲掉——冲掉时行高一缩一涨，就是演练里看到的「单子在跳」。改了 REF 才清。
@@ -2008,8 +2021,8 @@
     const img = overlay.querySelector(".receipt-viewer-img");
     const meta = overlay.querySelector(".receipt-viewer-meta");
     const open = overlay.querySelector(".receipt-viewer-open");
-    const user = tr.querySelector("td:nth-child(4)")?.textContent.trim() || "";
-    const amt = tr.querySelector("td:nth-child(5)")?.firstChild?.textContent?.trim() || "";
+    const user = tr.querySelector(".pend-user")?.textContent.trim() || "";
+    const amt = tr.querySelector(".pend-amt-value")?.textContent.trim() || "";
     if (meta) meta.textContent = [tr.dataset.txid, user, amt].filter(Boolean).join(" · ");
     overlay.classList.remove("is-zoomed");
     img.removeAttribute("src");
@@ -2071,7 +2084,7 @@
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape" && overlay.classList.contains("show")) close();
     });
-    document.getElementById("pending-tx-rows")?.addEventListener("click", (e) => {
+    document.getElementById("pending-tx-panel")?.addEventListener("click", (e) => {
       const btn = e.target.closest(".pend-receipt:not(.is-none)");
       if (!btn) return;
       const tr = btn.closest("tr[data-txid]");
@@ -2093,19 +2106,29 @@
       ? '<option value="split">拆分调钱</option>'
       : `<option value="bank">本户</option>${cStatusInUse() ? '<option value="help">调钱</option>' : ""}<option value="split">拆分调钱</option><option value="redeposit">REDEP</option>`;
     return `<tr data-txid="${esc(r.tx_id)}" data-tx-type="${esc(String(r.tx_type || "").toUpperCase())}" data-tx-time="${esc(r.tx_time || "")}" data-pending-amount="${esc(remaining)}" data-paid="${esc(paid)}" data-platform="${esc(String(r.platform_status || "").toUpperCase())}" data-receipt="${esc(String(r.attachment_url || "").trim())}" data-saved-ref="${esc(r.slip_ref || "")}">
-      <td><span translate="no">${esc(r.tx_type)}</span>${platformBadgeHtml(r.platform_status)}</td>
-      <td><div class="pend-datetime"><label class="pend-date" title="调整入账日期（平台日期 ${esc(dateFromSql(r.tx_time, pendDate))}）"><span class="pend-date-label" aria-hidden="true">${esc(compactDateLabel(pendDate))}</span><input class="pend-date-input" type="date" value="${esc(pendDate)}"${pendMinDate ? ` min="${esc(pendMinDate)}"` : ""} max="${esc(todaySydney())}" aria-label="入账日期，平台原始日期 ${esc(dateFromSql(r.tx_time, pendDate))}"></label><input class="pend-time" type="time" step="60" value="${esc(pendTime)}" title="${esc(r.tx_time || "")}" aria-label="入账时间"></div></td>
-      <td class="mono" translate="no">${esc(r.tx_id)}</td>
-      <td translate="no">${esc(r.username)} / ${esc(pendName)}</td>
-      <td>${fmt(r.amount)}${partial ? `<div class="pend-paid-note"><span>已付</span> <b translate="no">${fmt(paid)}</b> · <span>还差</span> <b translate="no">${fmt(remaining)}</b></div>` : ""}</td>
-      <td>${isWd
+      <td class="pend-receipt-cell">${receiptThumbHtml(r)}</td>
+      <td class="pend-main">
+        <div class="pend-l1">
+          <span class="pend-type"><span class="pend-type-label" translate="no">${esc(r.tx_type)}</span>${platformBadgeHtml(r.platform_status)}</span>
+          <span class="pend-user" translate="no">${esc(r.username)} / ${esc(pendName)}</span>
+          <span class="pend-txid mono" translate="no">${esc(r.tx_id)}</span>
+          <button type="button" class="pend-remark-toggle" aria-expanded="false">备注</button>
+          <span class="pend-amt"><span class="pend-amt-value">${fmt(r.amount)}</span>${partial ? `<span class="pend-paid-note"><span>已付</span> <b translate="no">${fmt(paid)}</b> · <span>还差</span> <b translate="no">${fmt(remaining)}</b></span>` : ""}</span>
+        </div>
+        <div class="pend-l2">
+          <div class="pend-datetime"><label class="pend-date" title="调整入账日期（平台日期 ${esc(dateFromSql(r.tx_time, pendDate))}）"><span class="pend-date-label" aria-hidden="true">${esc(compactDateLabel(pendDate))}</span><input class="pend-date-input" type="date" value="${esc(pendDate)}"${pendMinDate ? ` min="${esc(pendMinDate)}"` : ""} max="${esc(todaySydney())}" aria-label="入账日期，平台原始日期 ${esc(dateFromSql(r.tx_time, pendDate))}"></label><input class="pend-time" type="time" step="60" value="${esc(pendTime)}" title="${esc(r.tx_time || "")}" aria-label="入账时间"></div>
+          <div class="pend-mode-cell">${isWd
          ? `<select class="pend-mode">${modeOptions}</select>
            <div class="pend-help-summary" hidden role="status" aria-label="调钱方向和状态"><strong>IN</strong><span translate="no">${esc(statusLabel("withdraw") || "WITHDRAW")}</span></div>`
-        : `<select class="pend-mode"><option value="bank">本户</option><option value="redeposit">REDEP</option></select>`}</td>
-      <td>${isWd
+        : `<select class="pend-mode"><option value="bank">本户</option><option value="redeposit">REDEP</option></select>`}</div>
+          <div class="pend-bank-cell">${isWd
          ? `<select class="pend-bank pend-bank-withdraw">${withdrawBankOptionsHtml(remaining)}</select>
-           <div class="pend-pay-note" role="status" aria-live="polite"></div>
-           <input class="pend-cstatus" list="cstatus-datalist" data-cstatus-pick aria-label="调钱 C STATUS" placeholder="C STATUS / multiple ok" hidden>
+           <input class="pend-cstatus" list="cstatus-datalist" data-cstatus-pick aria-label="调钱 C STATUS" placeholder="C STATUS / multiple ok" hidden>`
+        : `<select class="pend-bank pend-bank-deposit">${depositBankOptionsHtml(r)}</select>`}</div>
+          ${pendingRefHtml(r)}
+        </div>
+        ${isWd
+         ? `<div class="pend-pay-note" role="status" aria-live="polite"></div>
            <div class="pend-split-panel" hidden>
              <div class="pend-split-summary"><span>已分配 <b class="pend-split-total">0.00</b> / ${esc(fmt(remaining))}</span><span class="pend-split-remaining">剩余 ${esc(fmt(remaining))}</span></div>
              <div class="pend-split-self-label">本户自付</div>
@@ -2118,15 +2141,15 @@
              <button type="button" class="btn btn-outline btn-xs pend-split-add">+ 添加协助方</button>
              <p class="pend-split-error" role="alert" aria-live="polite"></p>
            </div>`
-        : `<select class="pend-bank pend-bank-deposit">${depositBankOptionsHtml(r)}</select>`}</td>
-      <td><input class="pend-remark" placeholder="REMARK"></td>
+        : ""}
+        <div class="pend-remark-cell"><input class="pend-remark" placeholder="REMARK" aria-label="REMARK"></div>
+      </td>
       <td class="pend-actions">
         <button type="button" class="btn btn-success btn-xs pend-approve">审批</button>
         ${partial
           ? '<button type="button" class="btn btn-outline btn-xs pend-close-short">按已付结单</button>'
           : '<button type="button" class="btn btn-outline btn-xs pend-reject">驳回</button>'}
       </td>
-      <td class="pend-receipt-cell">${receiptCellHtml(r)}</td>
     </tr>`;
   }
   function bindPendingTxRow(tr) {
@@ -2136,6 +2159,19 @@
     const markDirty = () => { tr.dataset.dirty = "1"; };
     tr.addEventListener("input", markDirty);
     tr.addEventListener("change", markDirty);
+    // REMARK 平时收着（CONTEXT.md「接单区分栏」），点「＋备注」才露出输入框；手机卡片上一直显示（CSS 管）。
+    // 填了字的收不起来——收起来就看不到这张单会带着备注入账；所以有字时按钮直接藏起来，清空了再出现。
+    const remarkToggle = tr.querySelector(".pend-remark-toggle");
+    const remarkInput = tr.querySelector(".pend-remark");
+    remarkToggle?.addEventListener("click", () => {
+      const open = !tr.classList.contains("is-remark-open");
+      tr.classList.toggle("is-remark-open", open);
+      remarkToggle.setAttribute("aria-expanded", open ? "true" : "false");
+      if (open) remarkInput?.focus();
+    });
+    remarkInput?.addEventListener("input", () => {
+      if (remarkToggle) remarkToggle.hidden = Boolean(remarkInput.value.trim());
+    });
     const refInput = tr.querySelector(".pend-ref-input");
     refInput?.addEventListener("change", () => savePendingRef(tr));
     refInput?.addEventListener("input", () => {
@@ -2232,36 +2268,43 @@
     syncHelp();
     if (refInput) renderPendingRefNote(tr);
   }
-  function updatePendingMore() {
-    const count = document.getElementById("pending-more-count");
-    if (count) count.textContent = pendingTxView.length ? `${pendingTxShown} / ${pendingTxView.length}` : "";
-    document.getElementById("pending-more-btn")?.toggleAttribute("hidden", pendingTxShown >= pendingTxView.length);
+  // 栏头笔数 = 这一类待审单的总数（不跟搜索走）；底下「已画 / 符合搜索」与「显示更多」各栏各管各的。
+  function updatePendingMore(type) {
+    const col = document.querySelector(`#pending-tx-panel .pending-col[data-type="${type}"]`);
+    if (!col) return;
+    const view = pendingTxView[type];
+    const shown = pendingTxShown[type];
+    const head = col.querySelector(".pending-col-count");
+    if (head) head.textContent = String(pendingRowsOfType(type).length);
+    const count = col.querySelector(".pending-more-count");
+    if (count) count.textContent = view.length ? `${shown} / ${view.length}` : "";
+    col.querySelector(".pending-more-btn")?.toggleAttribute("hidden", shown >= view.length);
   }
-  function appendPendingTxRows(count) {
-    const txBody = document.getElementById("pending-tx-rows");
+  function appendPendingTxRows(type, count) {
+    const txBody = pendingRowsBody(type);
     if (!txBody) return;
-    const next = pendingTxView.slice(pendingTxShown, pendingTxShown + count);
+    const next = pendingTxView[type].slice(pendingTxShown[type], pendingTxShown[type] + count);
     if (next.length) {
       const defaultPendTime = nowTime();
       txBody.insertAdjacentHTML("beforeend", next.map((r) => pendingTxRowHtml(r, defaultPendTime)).join(""));
       txBody.querySelectorAll("tr[data-txid]:not([data-bound])").forEach(bindPendingTxRow);
-      pendingTxShown += next.length;
+      pendingTxShown[type] += next.length;
     }
-    updatePendingMore();
+    updatePendingMore(type);
   }
   function renderPendingTx() {
-    const txBody = document.getElementById("pending-tx-rows");
-    if (!txBody) return;
-    pendingTxView = window.filterPendingRows(pendingTxAll, {
-      q: document.getElementById("pending-search")?.value || "",
-      type: document.getElementById("pending-type")?.value || "",
-    });
-    pendingTxShown = 0;
-    txBody.innerHTML = pendingTxView.length ? "" : pendingEmptyRowHtml();
-    appendPendingTxRows(window.PENDING_PAGE_SIZE || 50);
+    for (const type of PENDING_TYPES) {
+      const txBody = pendingRowsBody(type);
+      if (!txBody) continue;
+      pendingTxView[type] = pendingViewFor(type);
+      pendingTxShown[type] = 0;
+      txBody.innerHTML = pendingTxView[type].length ? "" : pendingEmptyRowHtml(type);
+      appendPendingTxRows(type, window.PENDING_PAGE_SIZE || 50);
+    }
   }
-  function pendingEmptyRowHtml() {
-    return `<tr class="pending-empty-row"><td colspan="10" class="sheet-empty">${pendingTxAll.length ? "没有匹配的平台单" : "暂无待审批平台单"}</td></tr>`;
+  // 一栏没单时两栏照旧并排、位置不动，空的那栏只写一行（CONTEXT.md「接单区分栏」）。
+  function pendingEmptyRowHtml(type) {
+    return `<tr class="pending-empty-row"><td colspan="3" class="sheet-empty">${pendingRowsOfType(type).length ? "没有匹配的平台单" : "暂无待审批平台单"}</td></tr>`;
   }
   // 别人审批 / 跳过掉了一行员工正在填的单：不拿掉（填的东西还在，人能看清发生了什么），
   // 标灰、锁住，留一个「移除」。
@@ -2275,14 +2318,16 @@
   // 后台刷新只做增量，与 renderPendingTx（搜索 / 类型筛选变了时的整块重画）分开：
   // 新单按服务端顺序（tx_time 升序）插到该在的位置，已被处理的单拿掉；员工动过的行
   // （data-dirty）绝不重画，被别人处理掉的只标灰。已经画出来的行一律原样保留。
+  // 两栏各自增量；单据缓存按两栏合起来还在画的单释放（只看一栏会把另一栏的图放掉）。
   function syncPendingTx() {
-    const txBody = document.getElementById("pending-tx-rows");
-    if (!txBody) return;
-    pendingTxView = window.filterPendingRows(pendingTxAll, {
-      q: document.getElementById("pending-search")?.value || "",
-      type: document.getElementById("pending-type")?.value || "",
-    });
     const live = new Set(pendingTxAll.map((r) => String(r.tx_id)));
+    for (const type of PENDING_TYPES) syncPendingColumn(type, live);
+    releaseReceipts(new Set([...document.querySelectorAll("#pending-tx-panel tr[data-txid]")].map((row) => row.dataset.txid)));
+  }
+  function syncPendingColumn(type, live) {
+    const txBody = pendingRowsBody(type);
+    if (!txBody) return;
+    pendingTxView[type] = pendingViewFor(type);
     const rendered = new Map();
     txBody.querySelectorAll("tr[data-txid]").forEach((row) => {
       const id = row.dataset.txid;
@@ -2294,11 +2339,11 @@
         row.remove();
       }
     });
-    const limit = Math.max(pendingTxShown, window.PENDING_PAGE_SIZE || 50);
+    const limit = Math.max(pendingTxShown[type], window.PENDING_PAGE_SIZE || 50);
     const defaultPendTime = nowTime();
     let anchor = null;
     let shown = 0;
-    for (const r of pendingTxView) {
+    for (const r of pendingTxView[type]) {
       if (shown >= limit) break;
       let row = rendered.get(String(r.tx_id));
       // 别人补付了一批（已付变了）：没动过的行按新的还差重画；动过的行不碰，多付由服务端拦。
@@ -2355,13 +2400,12 @@
       anchor = row;
       shown += 1;
     }
-    pendingTxShown = shown;
-    releaseReceipts(new Set([...txBody.querySelectorAll("tr[data-txid]")].map((row) => row.dataset.txid)));
+    pendingTxShown[type] = shown;
     const emptyRow = txBody.querySelector("tr.pending-empty-row");
     if (txBody.querySelector("tr[data-txid]")) emptyRow?.remove();
-    else if (emptyRow) emptyRow.outerHTML = pendingEmptyRowHtml();
-    else txBody.insertAdjacentHTML("beforeend", pendingEmptyRowHtml());
-    updatePendingMore();
+    else if (emptyRow) emptyRow.outerHTML = pendingEmptyRowHtml(type);
+    else txBody.insertAdjacentHTML("beforeend", pendingEmptyRowHtml(type));
+    updatePendingMore(type);
   }
   let pendingLoadRequest = 0;
   // PAPUA 接单区只有平台订单一页（2026-11-23 去掉「已跳过」：动作只剩审批 / 驳回）。
@@ -2737,9 +2781,13 @@
   function resetIntake() {
     intakeCounts = null;
     pendingTxAll = [];
-    pendingTxShown = 0;
-    const txBody = document.getElementById("pending-tx-rows");
-    if (txBody) txBody.innerHTML = "";
+    for (const type of PENDING_TYPES) {
+      pendingTxShown[type] = 0;
+      pendingTxView[type] = [];
+      const txBody = pendingRowsBody(type);
+      if (txBody) txBody.innerHTML = "";
+      updatePendingMore(type); // 栏头笔数别挂着上一家公司的
+    }
   }
 
   document.addEventListener("DOMContentLoaded", () => {
@@ -3026,10 +3074,11 @@
       btn.addEventListener("click", () => switchPendingTab(btn.dataset.tab));
     });
     document.getElementById("pending-search")?.addEventListener("input", renderPendingTx);
-    document.getElementById("pending-type")?.addEventListener("change", renderPendingTx);
-    document.getElementById("pending-more-btn")?.addEventListener("click", () => appendPendingTxRows(window.PENDING_PAGE_SIZE || 50));
+    document.querySelectorAll("#pending-tx-panel .pending-more-btn").forEach((btn) => {
+      btn.addEventListener("click", () => appendPendingTxRows(btn.dataset.type, window.PENDING_PAGE_SIZE || 50));
+    });
     setupReceiptViewer();
-    document.getElementById("pending-tx-rows")?.addEventListener("click", (e) => {
+    document.getElementById("pending-tx-panel")?.addEventListener("click", (e) => {
       const tr = e.target.closest("tr[data-txid]");
       if (!tr) return;
       const txId = tr.dataset.txid;

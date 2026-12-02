@@ -2916,12 +2916,11 @@ input[data-cstatus-pick][data-cstatus-desktop] {
   color: #38bdf8;
 }
 
-/* 待处理：搜索 / 类型筛选 / 显示更多（见 pending-filter.js）。 */
-#bk-intake .pending-toolbar { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 8px; }
-#bk-intake .pending-toolbar input { flex: 1 1 220px; min-width: 0; }
-#bk-intake .pending-toolbar select { flex: 0 0 auto; width: auto; }
-#bk-intake .pending-more { display: flex; align-items: center; justify-content: center; gap: 10px; padding: 8px 0 0; color: var(--text-soft); font-size: var(--text-xs); }
-#bk-intake .pending-more:has(#pending-more-count:empty) { display: none; }
+/* 待处理：搜索在标题行、两栏共用；「显示更多」每栏一个（见 pending-filter.js、CONTEXT.md「接单区分栏」）。 */
+#bk-intake .pending-search { flex: 0 1 300px; width: auto; min-width: 140px; min-height: var(--control-h-sm); font-size: var(--text-sm); }
+.bk-intake.is-empty .pending-search { display: none; }
+#bk-intake .pending-more { display: flex; align-items: center; justify-content: center; gap: 10px; padding: 6px 0; border-top: 1px solid var(--border); color: var(--text-soft); font-size: var(--text-xs); }
+#bk-intake .pending-more:has(.pending-more-count:empty) { display: none; }
 /* 面板里多了工具栏和「显示更多」，表格不能再占 100% 高，否则底下那条被 overflow:hidden 切掉。 */
 #bk-intake #pending-tx-panel { display: flex; flex-direction: column; }
 #bk-intake #pending-tx-panel .table-wrap { flex: 1 1 auto; min-height: 0; height: auto; }
@@ -2959,26 +2958,6 @@ input[data-cstatus-pick][data-cstatus-desktop] {
 }
 #bk-intake .bank-table tbody tr:hover td {
   background: var(--surface-2);
-}
-#bk-intake .bank-table th:nth-child(1) { width: 70px; }
-#bk-intake .bank-table th:nth-child(2) { width: 174px; }
-#bk-intake .bank-table th:nth-child(3) { width: 125px; }
-#bk-intake .bank-table th:nth-child(4) { width: 170px; }
-#bk-intake .bank-table th:nth-child(5) { width: 80px; text-align: right; }
-#bk-intake .bank-table th:nth-child(6) { width: 146px; }
-#bk-intake .bank-table th:nth-child(7) { width: 220px; }
-#bk-intake .bank-table th:nth-child(8) { width: 100px; }
-#bk-intake .bank-table th:nth-child(9) { width: 125px; }
-#bk-intake .bank-table td:nth-child(4),
-#bk-intake .bank-table td:nth-child(7),
-#bk-intake .bank-table td:nth-child(8) {
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-#bk-intake .bank-table td:nth-child(7) { overflow: visible; }
-#bk-intake .bank-table td:nth-child(5) {
-  text-align: right;
-  font-family: var(--font-mono);
 }
 #bk-intake select,
 #bk-intake input {
@@ -3263,10 +3242,9 @@ input[data-cstatus-pick][data-cstatus-desktop] {
 }
 
 /* USER（账号 / 姓名）不截断：审批时要核对姓名，省略号会把「Harmanjot Singh Jhamant」
-   切成半个名字。只换行，不加宽列，其他列不受影响。全宽度生效。 */
-#bk-intake .bank-table td:nth-child(4) {
+   切成半个名字。只换行，全宽度生效。 */
+#bk-intake .pend-user {
   white-space: normal;
-  overflow: visible;
   overflow-wrap: anywhere;
   line-height: 1.35;
 }
@@ -3274,8 +3252,8 @@ input[data-cstatus-pick][data-cstatus-desktop] {
 /* ===== 待处理 · 手机卡片 (≤700) =====
    员工只靠手机审批：表格 1222px 宽时「审批」按钮在三屏以外。这里只用 CSS 把每个 <tr>
    排成一张卡片，DOM、类名、事件全部不动——审批/跳过/拆分的逻辑都是 tr.querySelector(...)，
-   换成别的结构就得两份渲染。列靠 nth-child 定位，改 server/index.js 里的表头顺序时这里要跟着改。
-   标签文字用 ::before 写死英文列名（与表头一致），不进 i18n 字典。 */
+   换成别的结构就得两份渲染。平台订单的格子按类名定位（2026-12-02 起，结构见 bank-ledger.js 的 pendingTxRowHtml），
+   已跳过的表仍按 nth-child。标签文字用 ::before 写死英文列名，不进 i18n 字典。 */
 @media (max-width: 700px) {
   #bk-intake .table-wrap {
     overflow-x: hidden;
@@ -3318,36 +3296,53 @@ input[data-cstatus-pick][data-cstatus-desktop] {
   #bk-intake select,
   #bk-intake input { min-height: 44px; font-size: var(--text-lg); }
 
-  /* 平台订单：TYPE | AMT / 单据 / USER / TRANS ID / DATE·TIME / MODE / BANK / REMARK / 按钮 */
-  #bk-intake #pending-tx-rows tr[data-txid] {
+  /* 平台订单：TYPE | AMT / 单据 / REF / USER / TRANS ID / DATE·TIME / MODE / BANK / REMARK / 按钮。
+     2026-12-02 桌面改成两行卡片（CONTEXT.md「接单区分栏」），行里多了 .pend-main / .pend-l1 / .pend-l2
+     三层容器；手机上用 display: contents 拆平，每个小格照旧各占一个 grid-area，卡片长相不变。
+     手机上 DEPOSIT / WITHDRAW 也分两组上下排（两栏结构是同一份 DOM）。 */
+  #bk-intake #pending-tx-panel .pending-rows tr[data-txid] {
     grid-template-areas:
       "type amt"
       "receipt receipt"
+      "ref ref"
+      "refnote refnote"
       "user user"
       "txid txid"
       "dt dt"
       "mode mode"
       "bank bank"
+      "pay pay"
+      "split split"
       "remark remark"
       "act act";
   }
-  #bk-intake #pending-tx-rows td:nth-child(1) { grid-area: type; align-self: center; font-size: var(--text-xs); font-weight: var(--weight-black); letter-spacing: .04em; color: var(--text-soft); }
-  #bk-intake #pending-tx-rows td:nth-child(2) { grid-area: dt; }
-  #bk-intake #pending-tx-rows td:nth-child(3) { grid-area: txid; color: var(--muted); font-size: var(--text-xs); }
-  #bk-intake #pending-tx-rows td:nth-child(4) { grid-area: user; font-size: var(--text-lg); font-weight: var(--weight-bold); color: var(--text); }
-  #bk-intake #pending-tx-rows td:nth-child(5) { grid-area: amt; align-self: center; text-align: right; font-size: var(--text-xl); font-weight: var(--weight-black); }
-  #bk-intake #pending-tx-rows td:nth-child(6) { grid-area: mode; }
-  #bk-intake #pending-tx-rows td:nth-child(7) { grid-area: bank; }
-  #bk-intake #pending-tx-rows td:nth-child(8) { grid-area: remark; }
-  #bk-intake #pending-tx-rows td:nth-child(9) { grid-area: act; display: flex; gap: 10px; padding-top: 4px; }
-  #bk-intake #pending-tx-rows td:nth-child(10) { grid-area: receipt; }
-  #bk-intake #pending-tx-rows .pend-receipt { height: 160px; }
-  #bk-intake #pending-tx-rows .pend-receipt.is-none { height: 44px; }
-  #bk-intake #pending-tx-rows .pend-receipt img { object-fit: contain; }
-  #bk-intake #pending-tx-rows td:nth-child(3)::before { content: "TRANS ID  "; white-space: pre; font-weight: var(--weight-bold); }
-  #bk-intake #pending-tx-rows td:nth-child(6)::before,
-  #bk-intake #pending-tx-rows td:nth-child(7)::before,
-  #bk-intake #pending-tx-rows td:nth-child(8)::before {
+  #bk-intake #pending-tx-panel .pending-rows :is(.pend-main, .pend-l1, .pend-l2) { display: contents; }
+  /* 没内容的区（REF 提示、实际转出、拆分面板）轨道是 0 高，但 row-gap 照算会留空白：行距改由各格的 margin 出。 */
+  #bk-intake #pending-tx-panel .pending-rows tr[data-txid] { row-gap: 0; }
+  #bk-intake #pending-tx-panel .pending-rows tr[data-txid] :is(.pend-type, .pend-amt, .pend-receipt-cell, .pend-ref, .pend-ref-note, .pend-user, .pend-txid, .pend-datetime, .pend-mode-cell, .pend-bank-cell, .pend-pay-note, .pend-split-panel, .pend-remark-cell) { margin-bottom: 8px; }
+  #bk-intake #pending-tx-panel .pending-rows tr[data-txid] .pend-pay-note:empty { margin-bottom: 0; }
+  #bk-intake #pending-tx-panel .pending-rows .pend-type { grid-area: type; align-self: center; font-size: var(--text-xs); font-weight: var(--weight-black); letter-spacing: .04em; color: var(--text-soft); }
+  #bk-intake #pending-tx-panel .pending-rows .pend-receipt-cell { grid-area: receipt; }
+  #bk-intake #pending-tx-panel .pending-rows .pend-ref { grid-area: ref; }
+  #bk-intake #pending-tx-panel .pending-rows .pend-ref-note { grid-area: refnote; }
+  #bk-intake #pending-tx-panel .pending-rows .pend-user { grid-area: user; font-size: var(--text-lg); font-weight: var(--weight-bold); color: var(--text); }
+  #bk-intake #pending-tx-panel .pending-rows .pend-txid { grid-area: txid; color: var(--muted); font-size: var(--text-xs); }
+  #bk-intake #pending-tx-panel .pending-rows .pend-datetime { grid-area: dt; }
+  #bk-intake #pending-tx-panel .pending-rows .pend-mode-cell { grid-area: mode; }
+  #bk-intake #pending-tx-panel .pending-rows .pend-bank-cell { grid-area: bank; }
+  #bk-intake #pending-tx-panel .pending-rows .pend-pay-note { grid-area: pay; }
+  #bk-intake #pending-tx-panel .pending-rows .pend-split-panel { grid-area: split; }
+  #bk-intake #pending-tx-panel .pending-rows .pend-remark-cell { grid-area: remark; }
+  #bk-intake #pending-tx-panel .pending-rows .pend-remark-toggle { display: none; }
+  #bk-intake #pending-tx-panel .pending-rows .pend-amt { grid-area: amt; align-self: center; text-align: right; font-size: var(--text-xl); font-weight: var(--weight-black); }
+  #bk-intake #pending-tx-panel .pending-rows .pend-actions { grid-area: act; display: flex; gap: 10px; padding-top: 4px; }
+  #bk-intake #pending-tx-panel .pending-rows .pend-receipt { height: 160px; }
+  #bk-intake #pending-tx-panel .pending-rows .pend-receipt.is-none { height: 44px; }
+  #bk-intake #pending-tx-panel .pending-rows .pend-receipt img { object-fit: contain; }
+  #bk-intake #pending-tx-panel .pending-rows .pend-txid::before { content: "TRANS ID  "; white-space: pre; font-weight: var(--weight-bold); }
+  #bk-intake #pending-tx-panel .pending-rows .pend-mode-cell::before,
+  #bk-intake #pending-tx-panel .pending-rows .pend-bank-cell::before,
+  #bk-intake #pending-tx-panel .pending-rows .pend-remark-cell::before {
     display: block;
     margin-bottom: 4px;
     color: var(--muted);
@@ -3355,9 +3350,11 @@ input[data-cstatus-pick][data-cstatus-desktop] {
     font-weight: var(--weight-bold);
     letter-spacing: .04em;
   }
-  #bk-intake #pending-tx-rows td:nth-child(6)::before { content: "MODE"; }
-  #bk-intake #pending-tx-rows td:nth-child(7)::before { content: "BANK / C STATUS"; }
-  #bk-intake #pending-tx-rows td:nth-child(8)::before { content: "REMARK"; }
+  #bk-intake #pending-tx-panel .pending-rows .pend-mode-cell::before { content: "MODE"; }
+  #bk-intake #pending-tx-panel .pending-rows .pend-bank-cell::before { content: "BANK / C STATUS"; }
+  #bk-intake #pending-tx-panel .pending-rows .pend-remark-cell::before { content: "REMARK"; }
+  /* 两栏在手机上上下排，各带一个组头。 */
+  #bk-intake .pending-col + .pending-col { margin-top: 14px; }
   #bk-intake .pend-remark { width: 100%; }
   #bk-intake .pend-split-row { grid-template-columns: minmax(0, 1fr) 96px 44px; }
   #bk-intake .pend-split-self { grid-template-columns: minmax(0, 1fr) 96px; }
@@ -3392,7 +3389,7 @@ input[data-cstatus-pick][data-cstatus-desktop] {
   #bk-intake #pending-skipped-rows td:nth-child(3)::before { content: "TRANS ID  "; white-space: pre; font-weight: var(--weight-bold); }
   #bk-intake #pending-skipped-rows td:nth-child(6)::before { content: "SKIPPED  "; white-space: pre; font-weight: var(--weight-bold); }
 
-  #bk-intake #pending-tx-rows td:nth-child(9) .btn,
+  #bk-intake #pending-tx-panel .pending-rows td.pend-actions .btn,
   #bk-intake #pending-skipped-rows td:nth-child(8) .btn {
     flex: 1 1 0;
     min-height: 48px;
@@ -5441,90 +5438,113 @@ body.no-cstatus .sheet-table td:has(> input[data-f="c_status"]) { display: none 
 .bk-intake.is-empty .bk-intake-body,
 .bk-intake.is-empty .pending-tabs { display: none; }
 #bk-intake .table-wrap { height: auto; max-height: min(52vh, 460px); }
-#bk-intake #pending-tx-panel,
-#bk-intake #pending-skipped-panel { overflow: visible; }
-/* 宽屏：整张表一屏摊开，不左右滚（用户 2026-11-09 要求）。原来是 min-width 1210px 的固定
-   列宽，这里改成固定列 + USER / REMARK 两列分剩下的宽度；日期叠在时间上面，审批 / 跳过
-   上下摆。选择器多带一层 #pending-tx-panel，压过上面那批 #bk-intake .bank-table 的列宽。 */
-@media (min-width: 701px) {
-  #bk-intake .table-wrap { overflow-x: hidden; overflow-y: auto; }
-  #bk-intake .bank-table,
-  #bk-intake #pending-skipped-panel .bank-table { min-width: 0; }
-  #bk-intake #pending-tx-panel .bank-table th,
-  #bk-intake #pending-tx-panel .bank-table td { padding: 6px; }
-  #bk-intake #pending-tx-panel .bank-table th:nth-child(1) { width: 64px; }
-  #bk-intake #pending-tx-panel .bank-table th:nth-child(2) { width: 112px; }
-  #bk-intake #pending-tx-panel .bank-table th:nth-child(3) { width: 104px; }
-  #bk-intake #pending-tx-panel .bank-table th:nth-child(4) { width: auto; }
-  #bk-intake #pending-tx-panel .bank-table th:nth-child(5) { width: 84px; }
-  #bk-intake #pending-tx-panel .bank-table th:nth-child(6) { width: 112px; }
-  #bk-intake #pending-tx-panel .bank-table th:nth-child(7) { width: 196px; }
-  #bk-intake #pending-tx-panel .bank-table th:nth-child(8) { width: auto; }
-  #bk-intake #pending-tx-panel .bank-table th:nth-child(9) { width: 76px; }
-  #bk-intake #pending-tx-panel .bank-table td:nth-child(1) { font-size: var(--text-2xs); }
-  #bk-intake #pending-tx-panel .bank-table td:nth-child(3) { white-space: normal; overflow-wrap: anywhere; font-size: var(--text-2xs); }
-  #bk-intake #pending-tx-panel .pend-datetime { grid-template-columns: minmax(0, 1fr); gap: 4px; }
-  #bk-intake #pending-tx-panel .pend-date { min-height: 26px; }
-  #bk-intake #pending-tx-panel .bank-table td.pend-actions .btn { display: flex; width: 100%; margin: 0 0 4px; }
-  #bk-intake #pending-skipped-panel .bank-table th { width: auto; }
+#bk-intake #pending-tx-panel { overflow: visible; }
+/* ===== 接单区两栏（2026-12-02 用户：「太开了、空间运用不起来」，规矩见 CONTEXT.md「接单区分栏」）=====
+   左 DEPOSIT、右 WITHDRAW，各自一个栏头（笔数）、各自滚动、各自「显示更多」。
+   分不分栏看接单区自己的宽度（container query），不看窗口：侧栏展开 / 收起自动跟着变。
+   ≥1300 左右排、两栏等高、各封顶 60vh；窄了上下叠、各封顶 40vh（叠起来别比一屏还高）。
+   线原本定 1100，实测 1366 笔电收起侧栏（接单区约 1200）分两栏时每栏 595px、卡片挤成 3～4 行，
+   不如上下叠每张两行，2026-12-02 用户定提到 1300：笔电一律上下叠，1920 屏左右排；
+   ≤700 是手机卡片（上面那段），两组上下排、不封顶，整个浮层一起滚。 */
+#bk-intake .pending-cols { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+#bk-intake .pending-col { display: flex; flex-direction: column; min-width: 0; overflow: hidden; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); background: var(--surface-solid); }
+#bk-intake .pending-col-head { display: flex; align-items: baseline; gap: 8px; padding: 6px 10px; border-bottom: 1px solid var(--border); color: var(--text-soft); font-size: var(--text-xs); font-weight: var(--weight-black); letter-spacing: .06em; }
+#bk-intake .pending-col-count { color: var(--text); font-family: var(--font-mono); font-size: var(--text-sm); }
+#bk-intake .pending-col[data-type="DEPOSIT"] .pending-col-head { box-shadow: inset 3px 0 0 var(--green); }
+#bk-intake .pending-col[data-type="WITHDRAW"] .pending-col-head { box-shadow: inset 3px 0 0 var(--orange); }
+#bk-intake .pending-col .table-wrap { flex: 1 1 auto; border: 0; border-radius: 0; }
+#bk-intake .pend-paid-note { display: block; }
+@media (max-width: 700px) {
+  #bk-intake .pending-col { overflow: visible; border: 0; background: transparent; }
+  #bk-intake .pending-col-head { margin-bottom: 8px; padding: 4px 8px; border: 0; border-radius: var(--radius-xs); background: var(--surface-2); }
+  #bk-intake .pending-col .pending-more { border-top: 0; }
+  /* 手机浮层的标题行装不下搜索框：折到下一整行。 */
+  #bk-intake .pending-search { flex: 1 1 100%; order: 9; }
 }
-/* 接单区放大 + 客户单据（2026-11-23 用户：「接单区太小」「顾客传的单据看不到」）。
-   接单区挪到交易页最上面；≥701 每张单排成一张两行卡片，最左是单据缩略图（跨两行）：
-   「单据 | 类型 | 单号 | 用户 | 金额 | 审批/跳过」/「单据 | 日期时间 | 模式 | BANK | REMARK | 审批/跳过」。
-   以前 ≥1181 是一行九列的表，字小、控件矮，又排在报表底下，所以「太小」。
-   同手机卡片一样只靠 CSS，DOM 与事件不动；列靠 nth-child 定位（第 9 格审批、第 10 格单据），
-   改表头顺序时要跟着改。 */
+/* ≥701：每张单两行卡片（访谈定的 A 版，原型在分支 prototype/intake-split）。
+   [单据 96px] [第一行：USER / NAME · TRANS ID · 平台小标 · ＋备注 …… 金额] [审批 / 驳回]
+               [第二行：日期 时间 · MODE · BANK · REF]
+               [提示 / 实际转出 / 拆分面板 / REMARK：有才出现]
+   提现没有单据格。DOM 是 bank-ledger.js 的 pendingTxRowHtml：三格 td（单据 / 主体 / 按钮），
+   主体里 .pend-l1 / .pend-l2 两行；手机靠 display: contents 把它们拆平。 */
 @media (min-width: 701px) {
-  #bk-intake .table-wrap { max-height: min(70vh, 760px); }
-  #bk-intake #pending-tx-panel .bank-table thead { display: none; }
+  #pending-tx-panel { container: pending-intake / inline-size; }
+  #bk-intake .pending-col .table-wrap { overflow-x: hidden; overflow-y: auto; max-height: 40vh; }
+  @container pending-intake (min-width: 1300px) {
+    #bk-intake .pending-cols { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+    #bk-intake .pending-col .table-wrap { max-height: 60vh; }
+  }
   #bk-intake #pending-tx-panel .bank-table,
-  #bk-intake #pending-tx-panel .bank-table tbody { display: block; }
-  #bk-intake #pending-tx-rows tr {
+  #bk-intake #pending-tx-panel .bank-table tbody { display: block; width: 100%; min-width: 0; }
+  #bk-intake #pending-tx-panel .pending-rows tr {
     display: grid;
-    grid-template-columns: 168px 168px 136px minmax(0, 1.2fr) minmax(0, 1fr) 104px;
-    grid-template-areas: "receipt type txid user amt act" "receipt dt mode bank remark act";
-    gap: 10px 14px;
+    grid-template-columns: 96px minmax(0, 1fr) 76px;
+    grid-template-areas: "receipt main act";
+    gap: 8px;
     align-items: start;
-    padding: 14px 12px;
+    padding: 8px;
     border-bottom: 1px solid var(--border);
   }
-  #bk-intake #pending-tx-rows tr:last-child { border-bottom: 0; }
-  #bk-intake #pending-tx-rows tr:hover { background: var(--surface-2); }
-  #bk-intake #pending-tx-panel #pending-tx-rows tr > td,
-  #bk-intake #pending-tx-panel #pending-tx-rows tr:hover > td { display: block; min-width: 0; padding: 0; border: 0; background: transparent; }
-  #bk-intake #pending-tx-rows tr > td[colspan] { grid-column: 1 / -1; padding: 18px 0; text-align: center; }
-  #bk-intake #pending-tx-panel #pending-tx-rows td:nth-child(1) { grid-area: type; align-self: center; font-size: var(--text-sm); font-weight: var(--weight-black); letter-spacing: .04em; color: var(--text-soft); }
-  #bk-intake #pending-tx-rows td:nth-child(2) { grid-area: dt; }
-  #bk-intake #pending-tx-panel #pending-tx-rows td:nth-child(3) { grid-area: txid; align-self: center; color: var(--muted); font-size: var(--text-sm); }
-  #bk-intake #pending-tx-rows td:nth-child(4) { grid-area: user; align-self: center; font-size: var(--text-lg); font-weight: var(--weight-bold); color: var(--text); }
-  #bk-intake #pending-tx-rows td:nth-child(5) { grid-area: amt; align-self: center; text-align: right; font-size: var(--text-2xl); font-weight: var(--weight-black); }
-  #bk-intake #pending-tx-rows td:nth-child(6) { grid-area: mode; }
-  #bk-intake #pending-tx-rows td:nth-child(7) { grid-area: bank; }
-  #bk-intake #pending-tx-rows td:nth-child(8) { grid-area: remark; }
-  #bk-intake #pending-tx-rows td:nth-child(9) { grid-area: act; align-self: center; }
-  /* 单据格跟着整行拉高：缩略图占满剩下的高度，下面是单据 REF（只有充值单有）。
-     图绝对定位铺满按钮：图片原始尺寸不许把这一行撑高。 */
-  #bk-intake #pending-tx-panel #pending-tx-rows td:nth-child(10) { grid-area: receipt; align-self: stretch; display: flex; flex-direction: column; gap: 6px; min-height: 112px; }
-  #bk-intake #pending-tx-rows td:nth-child(10) .pend-receipt { position: relative; flex: 1 1 0; min-height: 64px; }
-  #bk-intake #pending-tx-rows td:nth-child(10) .pend-receipt img { position: absolute; inset: 0; }
-  #bk-intake #pending-tx-panel .pend-datetime { grid-template-columns: 64px minmax(0, 1fr); gap: 6px; }
-  #bk-intake #pending-tx-panel .pend-date { min-height: var(--control-h); }
-  #bk-intake #pending-tx-rows :is(.pend-time, .pend-mode, .pend-bank, .pend-cstatus, .pend-remark) { min-height: var(--control-h); font-size: var(--text-base); }
-  #bk-intake #pending-tx-panel #pending-tx-rows td.pend-actions .btn { min-height: var(--control-h); font-size: var(--text-base); justify-content: center; }
+  #bk-intake #pending-tx-panel .pending-rows tr[data-tx-type="WITHDRAW"] { grid-template-columns: minmax(0, 1fr) 76px; grid-template-areas: "main act"; }
+  #bk-intake #pending-tx-panel .pending-rows tr:last-child { border-bottom: 0; }
+  #bk-intake #pending-tx-panel .pending-rows tr:hover { background: var(--surface-2); }
+  #bk-intake #pending-tx-panel .pending-rows tr > td,
+  #bk-intake #pending-tx-panel .pending-rows tr:hover > td { min-width: 0; max-width: none; padding: 0; border: 0; background: transparent; white-space: normal; overflow: visible; }
+  #bk-intake #pending-tx-panel .pending-rows tr > td[colspan] { grid-column: 1 / -1; padding: 14px 0; text-align: center; }
+
+  /* 单据：跟着整张卡拉高，图绝对定位铺满（原始尺寸不许把卡撑高）。提现没有这一格。 */
+  #bk-intake #pending-tx-panel .pending-rows td.pend-receipt-cell { grid-area: receipt; align-self: stretch; display: flex; min-height: 64px; }
+  #bk-intake #pending-tx-panel .pending-rows tr[data-tx-type="WITHDRAW"] > td.pend-receipt-cell { display: none; }
+  #bk-intake #pending-tx-panel .pending-rows .pend-receipt { position: relative; flex: 1 1 auto; min-height: 64px; }
+  #bk-intake #pending-tx-panel .pending-rows .pend-receipt img { position: absolute; inset: 0; }
+
+  #bk-intake #pending-tx-panel .pending-rows td.pend-main { grid-area: main; display: flex; flex-direction: column; gap: 6px; }
+  #bk-intake #pending-tx-panel .pending-rows td.pend-actions { grid-area: act; display: grid; gap: 4px; }
+  #bk-intake #pending-tx-panel .pending-rows td.pend-actions .btn { display: flex; width: 100%; min-height: var(--control-h-sm); margin: 0; font-size: var(--text-sm); justify-content: center; }
+
+  /* 第一行：名字可以换行（要核对姓名，不截断），金额永远靠右。 */
+  #bk-intake .pend-l1 { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; min-width: 0; }
+  #bk-intake .pend-l1 .pend-user { order: 1; flex: 0 1 auto; min-width: 0; color: var(--text); font-size: var(--text-base); font-weight: var(--weight-bold); }
+  #bk-intake .pend-l1 .pend-txid { order: 2; color: var(--muted); font-size: var(--text-2xs); white-space: nowrap; }
+  #bk-intake .pend-l1 .pend-type { order: 3; }
+  #bk-intake .pend-l1 .pend-type-label { display: none; }
+  #bk-intake .pend-l1 .pend-type:not(:has(.pend-platform:not([hidden]))) { display: none; }
+  #bk-intake .pend-l1 .pend-platform { margin: 0; }
+  #bk-intake .pend-l1 .pend-remark-toggle { order: 4; }
+  #bk-intake .pend-l1 .pend-amt { order: 5; display: flex; flex-direction: column; align-items: flex-end; margin-left: auto; color: var(--text); font-size: var(--text-xl); font-weight: var(--weight-black); font-variant-numeric: tabular-nums; line-height: 1.2; white-space: nowrap; }
+  #bk-intake .pend-l1 .pend-paid-note { font-size: var(--text-2xs); }
+
+  /* 第二行：日期 时间 · MODE · BANK（吃剩下的宽）· REF；REF 的提示折到下一整行。 */
+  #bk-intake .pend-l2 { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+  #bk-intake #pending-tx-panel .pend-l2 .pend-datetime { flex: 0 0 168px; grid-template-columns: 58px minmax(0, 1fr); gap: 4px; }
+  #bk-intake .pend-l2 .pend-mode-cell { flex: 0 0 84px; min-width: 0; }
+  #bk-intake .pend-l2 .pend-mode-cell:has(.pend-help-summary:not([hidden])) { flex-basis: 200px; }
+  #bk-intake .pend-l2 .pend-bank-cell { flex: 1 1 130px; min-width: 0; }
+  /* 150：1920 屏展开侧栏时每栏约 775px，主体约 570px，170 就差那几像素把 REF 挤到第三行。 */
+  #bk-intake .pend-l2 .pend-ref { flex: 0 1 150px; min-width: 110px; }
+  #bk-intake .pend-l2 .pend-ref-note { flex: 1 1 100%; }
+  #bk-intake .pend-l2 :is(.pend-mode, .pend-cstatus) { margin-bottom: 0; }
+  #bk-intake .pend-l2 .pend-help-summary { margin-top: 4px; }
+
+  /* REMARK 平时收着，点「＋备注」展开（bank-ledger.js 的 bindPendingTxRow）。 */
+  #bk-intake .pend-remark-cell { display: none; }
+  #bk-intake .pending-rows tr.is-remark-open .pend-remark-cell { display: block; }
+
+  /* 密度：控件 32、金额 20、边距 8（≤768 触屏的 --control-h-sm 自动是 44）。 */
+  #bk-intake #pending-tx-panel .pend-date { min-height: var(--control-h-sm); }
+  #bk-intake #pending-tx-panel .pending-rows :is(.pend-time, .pend-mode, .pend-bank, .pend-cstatus, .pend-remark, .pend-ref-input) { min-height: var(--control-h-sm); font-size: var(--text-sm); }
 }
-/* 窄一点的宽屏（平板、半屏窗口）六列两行会把 USER 挤成一个字宽：改成四行，单据跨四行在左、审批 / 跳过在右。 */
-@media (min-width: 701px) and (max-width: 1180px) {
-  #bk-intake #pending-tx-rows tr {
-    grid-template-columns: 152px minmax(0, 1fr) minmax(0, 1fr) 92px;
-    grid-template-areas:
-      "receipt type   amt    act"
-      "receipt user   txid   act"
-      "receipt dt     mode   act"
-      "receipt bank   remark act";
-  }
-  #bk-intake #pending-tx-panel #pending-tx-rows td:nth-child(3) { text-align: right; }
+/* 「＋备注」：长得像链接，不抢审批按钮的眼。手机上不出现（REMARK 一直显示）。 */
+#bk-intake .pend-remark-toggle { padding: 0 2px; border: 0; background: none; color: var(--primary-text, var(--primary)); font-size: var(--text-xs); font-weight: var(--weight-bold); white-space: nowrap; cursor: pointer; }
+#bk-intake .pend-remark-toggle::before { content: "＋"; }
+#bk-intake .pend-remark-toggle[aria-expanded="true"]::before { content: "－"; }
+#bk-intake .pend-remark-toggle:hover { text-decoration: underline; }
+#bk-intake .pend-remark-toggle[hidden] { display: none; }
+/* 平板触屏（701–768）：点击区跟别的控件一样高。 */
+@media (max-width: 768px) {
+  #bk-intake .pend-remark-toggle { min-height: var(--control-h-sm); }
 }
-/* 客户单据缩略图（bank-ledger.js 的 receiptCellHtml / loadReceiptThumb）：点开 #receipt-viewer 看大图。 */
+/* 客户单据缩略图（bank-ledger.js 的 receiptThumbHtml / loadReceiptThumb）：点开 #receipt-viewer 看大图。 */
 .pend-receipt {
   display: grid;
   place-items: center;

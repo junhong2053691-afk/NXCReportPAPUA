@@ -65,13 +65,20 @@
 >   - **`PROCESSING`**（文档没写，盘方后台有人点开单子时的状态）按「还没结果」处理（`PLATFORM_OPEN`）：
 >     审批 / 驳回都先回写盘方，补查继续查，接单区挂「平台处理中」小标。测试 `platform-pending.test.js`。
 > - **接单区放大 + 客户单据（2026-11-23 用户要求）**：接单区挪到交易页工具栏下面、渠道列表与今日报表**之前**；
->   ≥701 每张单是两行卡片（701–1180 四行），最左是客户付款单据缩略图，点开 `#receipt-viewer` 看大图。
+>   最左是客户付款单据缩略图，点开 `#receipt-viewer` 看大图。（卡片排法 2026-12-02 已被下面「接单区分栏」取代。）
 >   单据地址 = 盘方 `details.slip`（`sync.js` 的 `attachmentUrlFromTransaction`），存 `bank_tx_pending.attachment_url`，
 >   `enqueuePendingTx` 每轮跟盘方对（后补 / 换图跟着换，没给图不清掉）。图由 `GET /api/banks/pending-tx/:txId/receipt`
 >   **服务端代取**（`lib/pendingReceipt.js`：只放行位图、不认内网地址、≤10MB），前端 fetch + `companyHeaders()` 做成 `blob:`——
 >   `<img src>` 带不了 `X-Company-Id`，CSP 也只放行 `img-src 'self' data: blob:`。**别放行 SVG**（blob: 继承本站源）。
->   行里第 9 格审批 / 跳过带 `pend-actions` 类、第 10 格是单据：找审批格用 `.pend-actions`，别再用 `lastElementChild`。
+>   找格子一律用类名（`.pend-actions` / `.pend-receipt-cell` / `.pend-user` / `.pend-amt-value`），别用 nth-child / `lastElementChild`。
 >   测试 `pending-receipt.test.js`。
+> - **接单区分栏（2026-12-02 用户要求，规矩见 `CONTEXT.md`「接单区分栏」）**：左 DEPOSIT、右 WITHDRAW 两栏
+>   （`.pending-col[data-type]` 各一个 `tbody.pending-rows`），分不分栏看 `#pending-tx-panel` 的容器宽度（≥1300，container query；原定 1100，笔电上两栏太挤）。
+>   类型下拉删了，搜索框 `#pending-search` 在标题行、两栏共用；`bank-ledger.js` 的 `pendingTxView` / `pendingTxShown`
+>   按类型各一份，`syncPendingTx` 逐栏增量、单据缓存按两栏合起来释放。每行三格 td（单据 / `.pend-main` / `.pend-actions`），
+>   `.pend-main` 里 `.pend-l1`（名字 · 单号 · 小标 · ＋备注 · 金额）/ `.pend-l2`（日期时间 · MODE · BANK · REF）；
+>   **手机卡片靠 `display: contents` 把这两层拆平**，各小格按类名排 grid-area——改结构时两段 CSS 一起看。
+>   REMARK 桌面收起（`tr.is-remark-open` 才显示）。原型三种排版在分支 `prototype/intake-split`。
 > - **单据 REF（2026-11-23 用户要求，`lib/slipRef.js`，规矩见 `CONTEXT.md`「单据 REF」）**：充值审批进银行（MODE 本户）
 >   必须有单据图（否则 409 `SLIP_REQUIRED`）、必须填 REF；REF 规范化（大写、去空格 / `-` / `/`，4～40 位字母数字）后
 >   同公司 deposit 查重（409 `SLIP_REF_DUPLICATE`）。REDEP 不管。**提现单、调钱弹窗的 REF 选填、不查重**

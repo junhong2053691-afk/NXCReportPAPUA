@@ -230,7 +230,7 @@ function pageLayout(title, active, body, script) {
 
 // 交易页（/bank-ledger.html）与交易记录页（/bank-transactions.html）共用同一份 bank-ledger.js，
 // 按 .bkv2 的 data-view 分流（2026-11-10 拆页）。两页的版本号必须一起换。
-const BANK_LEDGER_SCRIPTS = ["/js/ledger-bank-pick.js?v=20261128wdgate1", "/js/operation-target.js?v=20261106drill1", "/js/render-gate.js?v=20261106drill1", "/js/pending-filter.js?v=20261123slipref3", "/js/display-format.js?v=20261118papua1", "/js/cstatus-sheet.js?v=20261113dd4", "/js/bank-common.js?v=20261127bankfee1", "/js/split-allocation.js?v=20261128splitfee1", "/js/bank-ledger.js?v=20261128feerow1"];
+const BANK_LEDGER_SCRIPTS = ["/js/ledger-bank-pick.js?v=20261128wdgate1", "/js/operation-target.js?v=20261106drill1", "/js/render-gate.js?v=20261106drill1", "/js/pending-filter.js?v=20261123slipref3", "/js/display-format.js?v=20261118papua1", "/js/cstatus-sheet.js?v=20261113dd4", "/js/bank-common.js?v=20261127bankfee1", "/js/split-allocation.js?v=20261128splitfee1", "/js/bank-ledger.js?v=20261202intakesplit1"];
 
 const pageRoutes = {
   "/": pageLayout(
@@ -459,11 +459,12 @@ const pageRoutes = {
 <div class="bk-intake-head">
 <h2 class="bk-intake-title" id="bk-intake-title">接单区</h2>
 <div class="pending-tabs" role="tablist" aria-label="待审批类型"><button type="button" class="btn btn-outline btn-xs pending-tab active" data-tab="tx" role="tab" aria-selected="true" aria-controls="pending-tx-panel">平台订单</button></div>
+<input type="search" id="pending-search" class="sheet-search pending-search" placeholder="搜索 TRANS ID / 用户 / 金额 / REF" aria-label="搜索平台单" autocomplete="off">
 <span class="bk-intake-empty" id="bk-intake-empty" hidden>✅ 暂无待审批</span>
 <div class="bk-intake-actions"><button type="button" class="bk-pending-action bk-pending-transfer" id="sheet-transfer-btn"><i data-lucide="arrow-left-right"></i>调钱</button><button type="button" class="icon-btn bk-intake-close" id="bk-intake-close" aria-label="关闭接单区"><i data-lucide="x"></i></button></div>
 </div>
 <div class="bk-intake-body" id="bk-intake-body">
-<div id="pending-tx-panel"><div class="pending-toolbar"><input type="search" id="pending-search" class="sheet-search" placeholder="搜索 TRANS ID / 用户 / 金额 / REF" aria-label="搜索平台单" autocomplete="off"><select id="pending-type" aria-label="平台单类型"><option value="">全部类型</option><option value="DEPOSIT">DEPOSIT</option><option value="WITHDRAW">WITHDRAW</option></select></div><div class="table-wrap data-surface"><table class="bank-table"><thead><tr><th>TYPE</th><th>DATE / TIME</th><th>TRANS ID</th><th>USER</th><th>AMT</th><th>MODE</th><th>BANK / C STATUS</th><th>REMARK</th><th></th><th>RECEIPT</th></tr></thead><tbody id="pending-tx-rows"></tbody></table></div><div class="pending-more"><span id="pending-more-count" translate="no"></span><button type="button" class="btn btn-outline btn-xs" id="pending-more-btn" hidden>显示更多</button></div></div>
+<div id="pending-tx-panel"><div class="pending-cols"><section class="pending-col" data-type="DEPOSIT" aria-label="DEPOSIT"><div class="pending-col-head"><span translate="no">DEPOSIT</span><b class="pending-col-count" translate="no"></b></div><div class="table-wrap data-surface"><table class="bank-table"><tbody class="pending-rows" data-type="DEPOSIT"></tbody></table></div><div class="pending-more"><span class="pending-more-count" translate="no"></span><button type="button" class="btn btn-outline btn-xs pending-more-btn" data-type="DEPOSIT" hidden>显示更多</button></div></section><section class="pending-col" data-type="WITHDRAW" aria-label="WITHDRAW"><div class="pending-col-head"><span translate="no">WITHDRAW</span><b class="pending-col-count" translate="no"></b></div><div class="table-wrap data-surface"><table class="bank-table"><tbody class="pending-rows" data-type="WITHDRAW"></tbody></table></div><div class="pending-more"><span class="pending-more-count" translate="no"></span><button type="button" class="btn btn-outline btn-xs pending-more-btn" data-type="WITHDRAW" hidden>显示更多</button></div></section></div></div>
 </div>
 </section>
 <div class="bk-top">
@@ -783,7 +784,7 @@ for (const route of Object.keys(pageRoutes)) {
     .replace('<link rel="stylesheet" href="/css/style.css?v=20260812transferfix1">', i18nHeadHtml + '<link rel="stylesheet" href="/css/style.css?v=20260812transferfix1">')
     .replace('<div class="company-bar glass-control" id="company-bar">', '<div class="company-bar glass-control" id="company-bar">' + companyCompactEntryHtml)
     .replace('<script src="/vendor/lucide-1.65.0.min.js"></script>', globalFeedbackHtml + i18nBootHtml + '<script src="/vendor/lucide-1.65.0.min.js"></script>')
-    .replace('/css/style.css?v=20260812transferfix1', '/css/style.css?v=20261128trffee1')
+    .replace('/css/style.css?v=20260812transferfix1', '/css/style.css?v=20261202intakesplit3')
     .replace('/js/customer-detail.js?v=20260731bankfix4', '/js/customer-detail.js?v=20261109mtd1')
     .replace('/css/style.css?v=20260802topbarflow1', '/css/style.css?v=20261001archive1')
     .replace('/js/app.js?v=20260802platformsound3', '/js/app.js?v=20261118branch1');
