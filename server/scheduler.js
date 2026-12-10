@@ -1,4 +1,4 @@
-const { runSync } = require("./services/sync");
+const { runSync, runPendingIntake } = require("./services/sync");
 const { getDb } = require("./db/init");
 const { listEnabledCompanies } = require("./lib/companies");
 
@@ -39,6 +39,8 @@ function startScheduler(cfg) {
   stopped = false;
   const fastSec = Math.max(4, Number(cfg.syncIntervalSeconds || 6));
   const slowSec = Math.max(20, Number(cfg.slowSyncIntervalSeconds || 45));
+  // 接单线默认 1 秒（2026-12-08 提速，原 2 秒）：盘方 PENDING 列表实测 60～150ms 一次。
+  const intakeSec = Math.max(1, Number(cfg.pendingIntakeIntervalSeconds || 1));
   const accessDeniedBackoffSec = Math.max(60, Number(cfg.accessDeniedBackoffSeconds || 300));
   const accessDeniedBackoffMaxSec = Math.max(accessDeniedBackoffSec, Number(cfg.accessDeniedBackoffMaxSeconds || 1800));
   const networkBackoffSec = Math.max(fastSec, Number(cfg.networkBackoffSeconds || 60));
@@ -48,7 +50,9 @@ function startScheduler(cfg) {
     "[scheduler] per-company parallel loops — fast",
     fastSec + "s",
     "/ slow",
-    slowSec + "s"
+    slowSec + "s",
+    "/ intake",
+    intakeSec + "s"
   );
 
   const beginCompany = (companyId) => {
@@ -66,7 +70,8 @@ function startScheduler(cfg) {
       const state = backoff.get(key);
       if (state && state.until > Date.now()) return;
       try {
-        await runSync({ quick: true, lane, companyId });
+        if (lane === "intake") await runPendingIntake({ companyId });
+        else await runSync({ quick: true, lane, companyId });
         if (state) {
           backoff.delete(key);
           console.log("[scheduler]", companyId, lane, "backoff cleared");
@@ -78,8 +83,11 @@ function startScheduler(cfg) {
           console.error("[scheduler:" + lane + "]", companyId, e.message);
           return;
         }
-        const base = denied ? accessDeniedBackoffSec : networkBackoffSec;
-        const max = denied ? accessDeniedBackoffMaxSec : networkBackoffMaxSec;
+        // 接单线断网时只歇几秒：apiCall 自己已经重试过，再歇一分钟就等于这一分钟的来单全看不见。
+        const netBase = lane === "intake" ? Math.max(intakeSec, 5) : networkBackoffSec;
+        const netMax = lane === "intake" ? 60 : networkBackoffMaxSec;
+        const base = denied ? accessDeniedBackoffSec : netBase;
+        const max = denied ? accessDeniedBackoffMaxSec : netMax;
         const prev = backoff.get(key) || { failures: 0, loggedAt: 0 };
         const failures = prev.failures + 1;
         const delaySec = Math.min(max, base * Math.pow(2, Math.min(failures - 1, 4)));
@@ -99,6 +107,8 @@ function startScheduler(cfg) {
     // so we stay silent here to avoid flooding the console every tick during an outage.
     // Fast lane: today tx + tail users + integrity + stats.
     scheduleLoop(() => runLane("fast"), fastSec * 1000, () => nextDelay("fast", fastSec * 1000));
+    // 接单线：只拉盘方 PENDING 单进接单区（直连关着时不发请求），不和快线 / 慢线排队。
+    scheduleLoop(() => runLane("intake"), intakeSec * 1000, () => nextDelay("intake", intakeSec * 1000));
     // Slow lane: rotating full user import + reconcile/prune. Staggered start.
     const slowDelay = setTimeout(() => {
       scheduleLoop(() => runLane("slow"), slowSec * 1000, () => nextDelay("slow", slowSec * 1000));

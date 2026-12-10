@@ -65,8 +65,8 @@
     tbody.innerHTML = statusRows.map((r) => `
       <tr data-value="${esc(r.value)}">
         <td class="mono" translate="no">${esc(r.value)}</td>
-        <td><input class="setting-input st-label" value="${esc(r.label || "")}"></td>
-        <td><input class="setting-color st-color" type="color" value="${esc(r.color || "#64748b")}"></td>
+        <td><input class="setting-input st-label" aria-label="Label · ${esc(r.value)}" value="${esc(r.label || "")}"></td>
+        <td><input class="setting-color st-color" type="color" aria-label="Label Color · ${esc(r.value)}" value="${esc(r.color || "#64748b")}"></td>
         <td translate="no"><span class="ledger-status" style="--ledger-status-accent:${esc(r.color || "#64748b")}">${esc(r.label || r.value)}</span></td>
         <td>
           <button type="button" class="btn btn-success btn-xs st-save">\u4fdd\u5b58</button>

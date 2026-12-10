@@ -851,6 +851,9 @@ const I18N_PHRASES = [
   [/^合计\s*(.+)$/, "Total $1"],
   [/^今日新注册\s*(.+)$/, "New today $1"],
   [/^新注册\s*(.+)$/, "New registrations $1"],
+  // 必须排在下面两条「充 … 提 …」前面：首页净额卡写的是「充值 K0.00 · 提款 K0.00」，
+  // 让下面那条先匹配会把「值」「款」当成金额，译成「Deposits 值 K0.00 · Withdrawals 款 K0.00」。
+  [/^充值\s*(.+?)\s*·\s*提款\s*(.+)$/, "Deposits $1 · Withdrawals $2"],
   [/^充\s*(.+?)\s*·\s*提\s*(.+)$/, "Deposits $1 · Withdrawals $2"],
   [/^充\s*(.+?)\s+提\s*(.+)$/, "Deposits $1 · Withdrawals $2"],
   [/^排序:\s*(.+?)\s*\|\s*共\s*(.+)$/, "Sort: $1 | Total $2"],
@@ -902,6 +905,17 @@ const I18N_PHRASES = [
   [/^往来账加载失败：(.+)$/, "Failed to load company expenses: $1"],
   [/^推荐人月报加载失败：(.+)$/, "Failed to load the top referral report: $1"],
   [/^活动领取加载失败：(.+)$/, "Failed to load promo claims: $1"],
+  // 2026-12-08 审查补的漏翻（首页 / 实时交易 / 公司设置 / 顾客链接）
+  [/^累计净额\s*(.+)$/, "Cumulative net $1"],
+  [/^充\s+(\S+)$/, "Dep $1"],
+  [/^提\s+(\S+)$/, "W/D $1"],
+  [/^今日顾客榜\s*\|\s*共\s*(\d+)\s*人\s*\|\s*排序:\s*(.+?)\s*\|\s*第\s*(\d+)\/(\d+)\s*页$/,
+    (_m, n, sort, page, pages) => `Today's customers | ${n} people | Sort: ${translateString(sort, "en")} | Page ${page}/${pages}`],
+  [/^(.+?)\s*·\s*报表日:\s*(.+)$/, "$1 · Report date: $2"],
+  [/^当前:\s*(.+)$/, (_m, label) => `Current: ${translateString(label, "en")}`],
+  [/^(.+)，查看顾客历史$/, "$1, view customer history"],
+  [/^(\d{4}-\d{2}-\d{2})，净额\s*(\S+)，充值\s*(\S+)，提现\s*(\S+)$/, "$1, net $2, deposits $3, withdrawals $4"],
+  [/^上次同步:\s*(.+)$/, "Last sync: $1"],
 ];
 const I18N_PHRASES_ZH = [
   [/^Entry date (\d{2}-\d{2}) is before the platform date (\d{2}-\d{2}) — please check$/, "入账日期早于平台单日期（$1，平台 $2），请检查"],
@@ -1118,7 +1132,7 @@ Object.assign(I18N.zh, {
   "启用 Telegram（关掉后所有 Bot 停止，期间的报警会留在队列里等重新打开）": "启用 Telegram（关掉后所有 Bot 停止，期间的报警会留在队列里等重新打开）",
   "余额达到该金额时推送 Telegram。跌回阈值下会自动复位，下次再达到会重新提醒。": "余额达到该金额时推送 Telegram。跌回阈值下会自动复位，下次再达到会重新提醒。",
   "只有这些 chat 能用 /balance、/today，其余一律静默。把 Bot 拉进群后发 /myid 即可获取，群 chat id 是负数。": "只有这些 chat 能用 /balance、/today，其余一律静默。把 Bot 拉进群后发 /myid 即可获取，群 chat id 是负数。",
-  "提现代付双方分别录入：客户所在公司在「待处理」里对这张提现单选「调钱」（记 WITHDRAW，放 HELP TRF），协助公司在这里录 CASH OUT；例如 EZ 帮 RX 付，RX 审批选调钱、C STATUS 填 EZ68，EZ 在这里录 CASH OUT、C STATUS 填 RX66。": "提现代付双方分别录入：客户所在公司在「待处理」里对这张提现单选「调钱」（记 WITHDRAW，放 HELP TRF），协助公司在这里录 CASH OUT；例如 EZ 帮 RX 付，RX 审批选调钱、C STATUS 填 EZ68，EZ 在这里录 CASH OUT、C STATUS 填 RX66。",
+  "提现代付双方分别录入：客户所在公司在「待处理」里对这张提现单选「调钱」（记 WITHDRAW，放 HELP TRF），协助公司在这里录 CASH OUT；例如 A 公司帮 B 公司付：B 审批选调钱、C STATUS 填 A，A 在这里录 CASH OUT、C STATUS 填 B。": "提现代付双方分别录入：客户所在公司在「待处理」里对这张提现单选「调钱」（记 WITHDRAW，放 HELP TRF），协助公司在这里录 CASH OUT；例如 A 公司帮 B 公司付：B 审批选调钱、C STATUS 填 A，A 在这里录 CASH OUT、C STATUS 填 B。",
 });
 Object.assign(I18N.en, {
   "笔数": "Count",
@@ -1285,7 +1299,7 @@ Object.assign(I18N.en, {
   "启用 Telegram（关掉后所有 Bot 停止，期间的报警会留在队列里等重新打开）": "Enable Telegram (turning this off stops every bot; alerts stay queued until it is switched back on)",
   "余额达到该金额时推送 Telegram。跌回阈值下会自动复位，下次再达到会重新提醒。": "Pushes to Telegram when the balance reaches this amount. It resets by itself once the balance falls back below the threshold, and fires again next time.",
   "只有这些 chat 能用 /balance、/today，其余一律静默。把 Bot 拉进群后发 /myid 即可获取，群 chat id 是负数。": "Only these chats can use /balance and /today; everything else is dropped silently. Add the bot to a group and send /myid to get the id — group ids are negative.",
-  "提现代付双方分别录入：客户所在公司在「待处理」里对这张提现单选「调钱」（记 WITHDRAW，放 HELP TRF），协助公司在这里录 CASH OUT；例如 EZ 帮 RX 付，RX 审批选调钱、C STATUS 填 EZ68，EZ 在这里录 CASH OUT、C STATUS 填 RX66。": "Both sides of an assisted withdrawal are entered separately: the customer's company approves the withdrawal in Pending with \"Transfer\" (recorded as WITHDRAW in HELP TRF), and the helping company enters CASH OUT here. E.g. if EZ pays for RX, RX approves with Transfer and C STATUS EZ68, and EZ enters CASH OUT here with C STATUS RX66.",
+  "提现代付双方分别录入：客户所在公司在「待处理」里对这张提现单选「调钱」（记 WITHDRAW，放 HELP TRF），协助公司在这里录 CASH OUT；例如 A 公司帮 B 公司付：B 审批选调钱、C STATUS 填 A，A 在这里录 CASH OUT、C STATUS 填 B。": "Both sides of an assisted withdrawal are entered separately: the customer's company approves the withdrawal in Pending with \"Transfer\" (recorded as WITHDRAW in HELP TRF), and the helping company enters CASH OUT here. E.g. if company A pays for company B, B approves with Transfer and C STATUS A, and A enters CASH OUT here with C STATUS B.",
 });
 
 // batch B: bank-accounts.js
@@ -2232,12 +2246,12 @@ Object.assign(I18N.en, {
 Object.assign(I18N.zh, {
   "本公司与各 C STATUS 往来方的每日净额 · 合计行为每日相加": "本公司与各 C STATUS 往来方的每日净额 · 合计行为每日相加",
   "正数 = 我方欠对方，负数 = 对方欠我方": "正数 = 我方欠对方，负数 = 对方欠我方",
-  "没有往来方：请先在「支付渠道」页设置 C STATUS": "没有往来方：请先在「支付渠道」页设置 C STATUS",
+  "没有往来方：请先在「支付设置」页添加 C STATUS": "没有往来方：请先在「支付设置」页添加 C STATUS",
 });
 Object.assign(I18N.en, {
   "本公司与各 C STATUS 往来方的每日净额 · 合计行为每日相加": "Daily net with each C STATUS counterparty · totals are the sum of daily rows",
   "正数 = 我方欠对方，负数 = 对方欠我方": "Positive = we owe them, negative = they owe us",
-  "没有往来方：请先在「支付渠道」页设置 C STATUS": "No counterparties yet: set up C STATUS on the Payment Channels page",
+  "没有往来方：请先在「支付设置」页添加 C STATUS": "No counterparties yet: add C STATUS on the Payment Settings page",
 });
 
 // batch H: MONTHLY REPORT › TOP REFERRAL
@@ -2334,10 +2348,34 @@ const RECEIPT_EN = {
   "驳回失败": "Could not reject",
   "平台处理中": "Platform processing",
   "盘方后台有人点开了这张单，还没有结果": "Someone opened this order in the platform back office; no result yet",
+  // 提现付款回单（2026-12-07，CONTEXT.md「提现回单」；bank-ledger.js 与 server/lib/payoutSlips.js）
+  "回单": "Slip",
+  "附上付款回单（1～5 张），审批时一起发给 JK": "Attach the payout slip (1–5 images); it is sent to JK with the approval",
+  "回单最多 5 张": "At most 5 slips",
+  "回单只能是 JPG / PNG / WEBP / GIF / BMP 图片": "Slips must be JPG / PNG / WEBP / GIF / BMP images",
+  "每张回单最多 10MB": "Each slip can be at most 10MB",
+  "请先附上付款回单（1～5 张），审批后就补不了": "Attach the payout slip first (1–5 images); it cannot be added after approval",
+  "请先附上付款回单（1～5 张）：回单会随审批发给 JK，审批后就补不了": "Attach the payout slip first (1–5 images): it is sent to JK with the approval and cannot be added later",
+  // 回单缩略图条 + 识别 REF（2026-12-08）
+  "添加付款回单": "Add payout slip",
+  "删除这张回单": "Remove this slip",
+  "点这里选图，也可以把图拖进来或 Ctrl+V 粘贴": "Click to choose images, or drag them here / paste with Ctrl+V",
+  "回单识别中…": "Reading slip…",
+  "已从回单填入 REF": "REF filled from slip",
+  "与回单识别不同": "Differs from slip",
+  "回单上没认出 REF，请手填": "No REF found on the slip; enter it manually",
+  "金额不符 · 回单": "Amount mismatch · slip",
+  "单据识别没开（或引擎暂时不可用），请手填 REF": "Slip OCR is off (or temporarily unavailable); enter the REF manually",
+  "一次识别一张回单": "One slip per OCR request",
+  "请上传一张回单图片": "Upload one slip image",
+  "只有提现单的付款回单要识别": "Only withdrawal payout slips are read",
+  "找不到这张待处理的单": "This pending order was not found",
+  "上传格式不对，请重新选回单再试": "Upload format is invalid; choose the slip again",
   // 单据 REF（2026-11-23，CONTEXT.md「单据 REF」；bank-ledger.js 与 server/lib/slipRef.js）
   "缺单据": "No receipt",
   "充值必须有单据：没有真钱进来请选 REDEP，否则等客户补单据或驳回": "A deposit needs a receipt. If no real money came in choose REDEP; otherwise wait for the customer's receipt or reject",
   "单据 REF": "Receipt REF",
+  "公司 ID：": "Company ID:",
   "照单据上的 Ref No 填": "Type the Ref No from the receipt",
   "REF 已入账过": "REF already recorded",
   "同 REF 待审单": "Same REF as pending",

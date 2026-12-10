@@ -60,10 +60,77 @@
 >     **原因选填（2026-11-27 用户要求：页面只弹 `showConfirmDialog` 确认 / 取消，不填原因）**——带了就写进审计和盘方备注
 >     （前 100 字），不带时备注只有「NXC Report 操作人」（`auditLog.optionalReason`）；顺序同审批「`prepareReject` 预检 → `rejectOnPlatform` 调 `/transactions/update`
 >     status=REJECTED → `rejectPendingTx` 记本地 `state='rejected'`」，盘方确认前本地不动；盘方回错就按单号查
->     （已驳回 / 取消照样记本地、已完成 409、仍未处理 502）。直连关着、或盘方本就已完成 / 驳回的单只记本地；
+>     （已驳回 / 取消照样记本地、已完成 409、仍未处理 502）。直连关着、或盘方本就已驳回 / 取消的单只记本地；
+>     **直连开着时盘方已完成的单不许驳回 / 跳过（2026-12-10 用户定）**：409 `PLATFORM_COMPLETED`（`platformCompletedCloseProblem`），
+>     只能审批入账（充值没真钱进来记 REDEP）——以前只记本地，压测里盘方后台先审完、员工再点驳回就留下「会员上了分、账上没有」。
+>     `GET /pending-tx` 每行带 `reject_blocked`，接单区据此不画驳回按钮（后台刷新跟着收 / 放，`syncPendingRejectButton`）。直连关着时照旧能驳回。
 >     直连关着时驳回的单若之后在盘方被审成完成，`reopenPlatformCompletedPending` 照样放回待处理。付过钱的提现不能驳回。
 >   - **`PROCESSING`**（文档没写，盘方后台有人点开单子时的状态）按「还没结果」处理（`PLATFORM_OPEN`）：
 >     审批 / 驳回都先回写盘方，补查继续查，接单区挂「平台处理中」小标。测试 `platform-pending.test.js`。
+> - **审批占位（2026-12-09 极限压测发现，`lib/approvalHolds.js`）**：审批是「预检 → await 盘方回写 → 写账」，
+>   中间那次网络请求期间别的审批看不到它要用的东西。压测撞出两种真事故：同一个单据 REF 的两张充值同时审，
+>   **两张都在盘方上分**、本地只记一张；同一户口两张提现同时审（各自够、合起来不够），两张都在盘方完成、第二张本地被余额闸拦下。
+>   现在 `routes/banks.js` 的 approve 在 `prepareApproval` 之后**紧接着（中间不许有 await）**`placeHold`（REF + 户口要付的金额 + 手续费），
+>   `finally` 释放；`prepareApproval` 查 REF 时看 `refHeldBy`，`assertCanPayFromBank(…, selfTxId)` 扣掉别人的 `heldCentsForBank`。
+>   写账事务里的余额复查照旧（ADR 0001）。只在进程内存里——服务是单进程，别拆成多进程跑审批。测试 `approval-holds.test.js`。
+>   **残留**：调钱弹窗转出（`submitTransfer`）本来就不查余额，也不看占位；回写那几百毫秒里有人从同一户口调钱出去，
+>   第二张提现仍可能在写账时被余额闸拦下（盘方已完成）。要堵得先改 ADR 0001 / 调钱的规矩。
+> - **极限压测 `scripts/stress/run.js`（2026-12-09）**：本机假盘方 + 临时库 + 子进程跑真的 `server/index.js`（`server-entry.js`
+>   只放行验证码、把 `cdn.stress.test` 的单据图改到本机取），按每秒 3～5 单造单（再加突发），8 个模拟员工审批 / 驳回并故意撞车，
+>   3 个模拟标签页开推送流 + 轮询，跑完逐张对账（漏单 / 双计 / 盘方本地不一致 / 余额 / 同 REF / 回单）。`--faults` 加盘方故障。
+>   **不碰真盘方、不碰真库**。改接单 / 审批 / 回写 / OCR 后跑一次：`node scripts/stress/run.js`（约 5 分钟），退出码 0 才算过。
+>   子进程带 `--expose-gc`，每 30 秒完整 GC 一次，`STRESS_METRIC` 里的 `retained_mb` = GC 后还留着的堆，**看泄漏只看它**（`heap_mb` 是 V8 懒回收的样子）。
+>   同一轮还修了两处随数据量变慢 / 涨内存的东西：
+>   - **`bank_ledger(company_id, tx_id)` 复合索引**（`idx_ledger_company_tx`）：没有它 SQLite 给接单区每张提现算已付时挑
+>     `idx_ledger_fee_of` 只按公司走，等于每张单扫一遍本公司全部流水（3300 张积压 × 4000 行流水：列表 535ms → 15ms）。
+>     OCR 挑单另补 `idx_bank_pending_state_type(state, tx_type, id)`。新加「按公司 + 单号」查流水的 SQL 时先 `EXPLAIN QUERY PLAN`。
+>   - **识别不用 `createScheduler`，自己排队，每个 worker 固定一个 jobId**（`services/slipOcr.js` 的 `buildOcrPool`）：
+>     tesseract.js 5.1.1 的 `createWorker` 按 `${action}-${jobId}` 把每个任务的 resolve 存进 `resolves`、从不删，连着整份识别结果；
+>     scheduler 每张给新 jobId → 一张约 80KB 永久留在堆里（压测 13 分钟 GC 后的堆 33→220MB）。固定 jobId 后条目被覆盖，
+>     3000 张 GC 后的堆一直 8MB。
+>   - **识别输出不要 `blocks`，词从 TSV 取**（`RECOGNIZE_OUTPUT` / `wordsFromTsv`）：blocks 由 worker 里的 `dump.js` 逐字建
+>     `ChoiceIterator` 且从不 destroy，worker 线程自己的堆跟着识别量涨（我们的 `gc()` 管不到，表现是进程 RSS 1 万张涨到 800MB；
+>     V8 堆设 96MB 上限时约 3000 张 worker OOM）。改 TSV 后 8000 张进程常驻约 70MB，还快三成。只有 `refConfidence` 用到词。
+>     **别改回「每 N 张换一套 worker」**：试过，要 terminate 线程，有一轮压测刚换完进程就原生崩溃（`0xC0000409`，没有任何日志）。
+>     **量 OCR 内存要加 `--max-old-space-size=96` 跑几千张**：只看主线程 GC 后的堆会漏掉 worker 线程里的泄漏。
+>     升级 tesseract.js 大版本前照这个量一下新版漏不漏。测试 `slip-ocr-pool.test.js`。
+>   - **快线没变化的行不写库（2026-12-10）**：快线每 6 秒把当天全部完成单送进 `upsertTransactions` + `enqueuePendingTx`，
+>     以前每张都无条件写（3300 张一轮主线程卡约 0.8 秒、随单量线性涨）。现在两处都先读库里那一行，**只在写语句真会改东西时才写**
+>     （`transactionUnchanged` / `enqueuePendingTx` 的 `current`）：3300 张 0.8s → 45ms，1 万张约 120ms。
+>     **比的是库、不是内存缓存**——本地删掉的单（`reopenPendingForLedger` 删防重锁、测试重置删旧单）下一轮照样补回来。
+>     `sync-unchanged-skip.test.js` 拿改之前的原版逐字拷贝在 600 种随机队列状态上对比结果；**改 `enqueuePendingTx` 的写语句时，
+>     下面那几个「会不会变」的判断要跟着改成和写语句的 WHERE 一致**，并同步更新测试里的原版拷贝。
+>   - **快线还是每轮拉全天（没改成只拉新单）**：盘方文档没写排序、没写 `sDate/eDate` 筛哪个时间、说每页「通常 10 条」且没有 pageSize 参数。
+>     原版试过水位线增量，丢过充值（`quickTransactionWindow` 的注释）。要改先在真盘方跑 `scripts/probe-platform-paging.js` 拿到这三件事。
+> - **提现必须附付款回单（2026-12-07 用户要求：PAPUA 提现 / 充值都不再进 JK 后台 BO，规矩见 `CONTEXT.md`「提现回单」）**：
+>   BO 传回单是审批时随 `/transactions/update` 一起发 `slip[]`，外部 API Key 也收（真单试传过，`scripts/try-withdraw-slip-upload.js`）。
+>   提现审批**要回写盘方时**（直连开、盘方待审 / 处理中）必须附 1～5 张图，否则 400 `PAYOUT_SLIP_REQUIRED`、不发盘方、不入账；REDEP 不要。
+>   盘方「已处理的单不能再改」→ 审完补不了，拆分调钱只有第一批能带。带图时审批 / 结单发 multipart（`payload` + `slip[]`），
+>   由 `lib/payoutSlips.js` 的 `readApprovalRequest` 自己解析（Node `Response#formData()`），**别为它放大全局 `express.json` 上限**；
+>   `completeOnPlatform(…, { slips })` → `apiCallOnce` 的 `opts.files`。只收位图（按文件头认）、文件名改成 `slip1.jpg`…，
+>   **图只转给 JK、本地不存**，审计 `pending.approved` 记 `metadata.payout_slips` 张数。前端选图只在提现行 REF 右边的缩略图条（操作格的「回单 0/5」按钮 2026-12-08 去掉），
+>   要不要回单看 `GET /pending-tx` 的 `payout_slip_required`；`api()` 遇到 FormData 不写 Content-Type。测试 `payout-slips.test.js`。
+>   **2026-12-08**：提现行 REF 右边放回单缩略图条（`renderPayoutSlipStrip`：单张删 / 追加 / 拖入 / 粘贴），每张新图发
+>   `POST /pending-tx/:txId/payout-slip-ocr`（`slipOcr.recognizeSlipImage`，内存里识别、不存图）自动填回执 REF，
+>   **只填空框或回单填过的值**，手改的不覆盖；回单金额不符只提醒。规矩见 `CONTEXT.md`「提现回单」。
+> - **来单 / OCR 提速（2026-12-02 用户要求：PAPUA 每秒都有单）**：
+>   - **接单线**：scheduler 每家公司第三条循环 `intake`（`config.json` 的 `pendingIntakeIntervalSeconds`，默认 2 秒），
+>     `sync.js` 的 `runPendingIntake` 只拉盘方 PENDING 单入队，**不排进 `companyChains`**（快线拉全天 COMPLETED
+>     随单量变慢、慢线导用户会堵快线，待审单以前排在它们后面）。快线不再调 `syncPlatformPending`。
+>     「谁不见了」补查每 6 秒一次。断网退避只歇 5～60 秒（快线 / 慢线是 60～300）。直连关着时一个请求都不发。
+>   - **OCR**：`services/slipOcr.js` 改成有活就连续做、空闲才每 1 秒看一次（原来每 5 秒一轮、一轮 2 张），
+>     起 `slipOcrWorkers` 个 tesseract worker 并行（2026-12-10 起没填时 = CPU 核数 − 1、夹在 2～4，填了以填的为准、上限 = 核数；
+>     压测每秒 15 单的突发里 2 个积压到 p90 30 秒、4 个 p90 3 秒）。
+>     实测单张识别约 0.5 秒、取图约 0.15 秒，2 个 worker 约 4 张/秒。
+>   - **页面**：交易页每 2 秒轮询 `GET /pending-counts?lite=1`（不算余额报警），按 `pending_sig` 指纹
+>     （单数 + 每行盘方状态 / OCR / REF / 单据图 / 金额）决定重拉接单区。以前只比单数——一进一出、OCR 识别完
+>     都要等 30 秒兜底才看得到。测试在 `slip-ocr.test.js`。
+>   - **第二轮（2026-12-08，规矩见 `CONTEXT.md`「接单区推送」）**：接单线默认改 **1 秒**；补查另起一条、不在接单线里 await；
+>     交易页开 `GET /api/banks/pending-stream` 长连接（`lib/pendingStream.js`），指纹一变服务端就推、页面马上拉一次——
+>     **用 fetch 读流不用 EventSource**（要带 `X-Company-Id`），2 秒轮询保留作后备；**只推指纹不推数据**，连接最长 5 分钟。
+>     变化来源 = `lib/pendingEvents.js` 的 `notifyPendingChanged`（入队 / 换图 / 盘方状态 / OCR 写回，合并后 `setImmediate` 发，
+>     调用方在事务里也没事）+ 每秒指纹巡检。OCR 订阅同一通知、进队即做（`createOcrLoop` 的 `kick`）；
+>     `fetchReceipt` 按地址内存缓存 10 分钟，OCR 和缩略图共用一次下载。测试 `intake-push.test.js`。
 > - **接单区放大 + 客户单据（2026-11-23 用户要求）**：接单区挪到交易页工具栏下面、渠道列表与今日报表**之前**；
 >   最左是客户付款单据缩略图，点开 `#receipt-viewer` 看大图。（卡片排法 2026-12-02 已被下面「接单区分栏」取代。）
 >   单据地址 = 盘方 `details.slip`（`sync.js` 的 `attachmentUrlFromTransaction`），存 `bank_tx_pending.attachment_url`，
@@ -89,7 +156,8 @@
 >   老测试夹具没有它也能跑。测试 `slip-ref.test.js`、`slip-ref-routes.test.js`。
 >   **OCR**：`services/slipOcr.js` 后台队列（本地 `tesseract.js`，单据不出服务器）把 REF 填成建议值
 >   （`slip_ref_source='ocr'`，手填的 `manual` 绝不覆盖），金额 / 收款账号存 `bank_tx_pending.ocr_*` 供接单区比对；
->   抓字段规则在 `lib/slipOcr.js`（只认 16 位 REF）。模型首次使用从 jsdelivr 下到 state 目录（`*.traineddata` 已 gitignore），
+>   抓字段规则在 `lib/slipOcr.js`（认 BSP 短信与 BSP 网银回执两种，后者 2026-12-08 加，13 位账号带 3 位分行号；只认 16 位 REF；**一张图里有几条短信只取最底下那条**，三个字段只从同一条里取、
+认不出就空着，绝不借上一条的——2026-12-04 用户要求）。模型首次使用从 jsdelivr 下到 state 目录（`*.traineddata` 已 gitignore），
 >   **生产机要能连外网一次**，或预先把 `eng.traineddata` 放进 state 目录。`config.json` 的 `"slipOcr": false` 可关。
 >   原型与识别率实验在分支 `prototype/slip-ocr`。测试 `slip-ocr.test.js`。
 >   **用上 OCR 结果（2026-11-27）**：读出的收款账号恰好对上一个运营中渠道就预选 BANK（优先于「只勾 1 户」，
@@ -205,6 +273,7 @@ $env:TUNNEL_EDGE_IP_VERSION="4"
 |---|---|
 | `scripts/check-api-access.js` | 改完盘方 IP 白名单后逐公司自检，**退出码 0 才允许启动服务** |
 | `scripts/print-platform-pending.js` | 真盘方演练第 ① 步：只读打印盘方 PENDING 单（默认 WITHDRAW）的字段清单与样本，**全部打码、没有不打码开关**，只发一次请求。`--company= --type= --status= --days= --rows=` |
+| `scripts/probe-platform-paging.js` | 只读查盘方交易列表**每页实际几条、按什么排序、`sDate/eDate` 筛下单还是完成时间**（快线改增量前必跑）。最多 5 个请求、不重试、只打统计不打行内容。`--company= --type= --minutes=` |
 | `scripts/vacuumSnapshot.js` | `VACUUM INTO` 打一致快照。库是 WAL，**别直接拷 `.db`**（会丢未 checkpoint 的 WAL） |
 | `scripts/skipAllPending.js` | 批量清空 `bank_tx_pending` 积压。默认 dry-run，`--yes` 才写 |
 | `scripts/preview-telegram.js` | 把 `/balance` `/blocked` `/today` 各分支渲一遍并打印每行显示宽度，肉眼查排版。只读内存库 |
@@ -284,6 +353,12 @@ $env:TUNNEL_EDGE_IP_VERSION="4"
   地址不变就会继续拿到旧文件——2026-11-09「只勾 1 户就预选」第一次上线就是漏了这一步，员工那边完全没变化
 - **尺寸只用 token**（`DESIGN.md`，2026-11-09 UI 精修）：字号 `--text-*` 8 档（11/12/13/14/16/20/24/32），控件高度
   `--control-h`（36，标准）/ `--control-h-sm`（32，表格行内），≤768 两档自动变 44；≤700 时 `--text-2xs` 变 12。新写死的 px 就是新的「大小不一」
+- **改完布局必须跑 `scripts/ui-layout-probe.js`（2026-12-08 用户要求「不要再有这种东西出现」）**：在改到的页面上，
+  分别以 1440 / 1100 / 800 / 375 宽度运行（DevTools 贴进去，或用 `javascript_tool`），必须回 `total: 0`。
+  只量整页溢出抓不到问题：`.table-wrap` 的 `overflow-x: auto` 会把卡片里被裁掉的列吞掉（支付设置 STATUS 卡就是这样漏掉的）。
+  探针还查容器内横滚、文字被裁 / 省略号、按钮 / 表头 / 徽章折行。刻意要横滚的容器标上
+  `data-scroll-min="N"`（容器宽度 < N 才允许）、`data-scroll-x="tablet"`（≤1100 允许）或 `"ok"`（始终允许）；
+  **不许为了让探针通过而乱加这些属性**。金额列绝不准出省略号（交易记录表靠固定列宽 + 容器查询 `@container`，别改回按视口的断点）
 - **没有顶栏**：同步状态 / 中 EN / 主题由 `pageLayout` 放进 `.page-shell` 的第一个子元素 `.page-actions`，CSS 网格把它排到
   **紧随其后的页头**（`.page-toolbar` / `.page-header`）右侧。新页面 body 的第一个元素应当是页头、H1 与侧栏页名一字不差——
   不是页头时开关会单独占一行（操作历史曾因外层包了一层 div，整页被挤进左列）；

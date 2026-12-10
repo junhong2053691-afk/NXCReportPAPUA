@@ -49,7 +49,7 @@ function ceRender(data) {
 
   if (!data.columns.length) {
     document.getElementById("ce-total").innerHTML = "";
-    renderTableState("ce-rows", 1, "没有往来方：请先在「支付渠道」页设置 C STATUS", "empty");
+    renderTableState("ce-rows", 1, "没有往来方：请先在「支付设置」页添加 C STATUS", "empty");
     return;
   }
 

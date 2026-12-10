@@ -281,7 +281,12 @@ test("回写进行中：同一张单不能被跳过 / 删除", async () => {
 test("拆分调钱：第一批就回写盘方锁住单子，后面的批次不再回写", async () => {
   addPending("SP-1", { type: "WITHDRAW", amount: 100 });
   platformHandler = () => ok({});
-  let r = await approve("SP-1", { mode: "help_split", self_rows: [{ bank_account_id: bankId, amount: 40 }] });
+  // 第一批要回写盘方，提现必须附付款回单（payout-slips.test.js 守着细节）。
+  const form = new FormData();
+  form.append("payload", JSON.stringify({ mode: "help_split", self_rows: [{ bank_account_id: bankId, amount: 40 }] }));
+  form.append("slip[]", new Blob([Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(16)])], { type: "image/jpeg" }), "a.jpg");
+  let r = await realFetch(`${base}/api/banks/pending-tx/SP-1/approve`, { method: "POST", body: form })
+    .then(async (res) => ({ status: res.status, body: await res.json() }));
   assert.equal(r.status, 200, JSON.stringify(r.body));
   assert.equal(r.body.closed, false);
   assert.equal(platformCalls.length, 1);

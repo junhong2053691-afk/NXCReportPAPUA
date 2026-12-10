@@ -159,6 +159,8 @@ async function apiCall(module, extra = {}, attempt = 1, companyId) {
 async function apiCallOnce(module, extra = {}, companyId, opts = {}) {
   if (!companyId) throw new Error("companyId required");
   const { form, apiUrl } = buildFormData(companyId, module, extra);
+  // 文件字段（提现付款回单 slip[]，lib/payoutSlips.js）：opts.files = [{ field, buf, type, name }]。
+  for (const f of opts.files || []) form.append(f.field, new Blob([f.buf], { type: f.type }), f.name);
   const timeoutMs = Number(opts.timeoutMs || loadCfg().apiTimeoutMs || 25000);
   let text;
   try {

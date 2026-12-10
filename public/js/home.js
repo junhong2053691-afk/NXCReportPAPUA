@@ -20,15 +20,15 @@ function renderCards(d) {
   animateValue(document.getElementById("cust-new"), d.customers.newToday, { prefix: "\u4eca\u65e5\u65b0\u6ce8\u518c " });
   if (d.bonus) {
     animateValue(document.getElementById("bonus-count"), d.bonus.count, { suffix: " \u7b14" });
-    animateValue(document.getElementById("bonus-total"), d.bonus.total, { prefix: "\u5408\u8ba1 $", decimals: 2 });
+    animateValue(document.getElementById("bonus-total"), d.bonus.total, { prefix: "\u5408\u8ba1 " + dashCurrencySymbol(), decimals: 2 });
   }
   if (d.manual) {
     animateValue(document.getElementById("manual-count"), d.manual.count, { suffix: " \u7b14" });
-    animateValue(document.getElementById("manual-total"), d.manual.total, { prefix: "\u5408\u8ba1 $", decimals: 2 });
+    animateValue(document.getElementById("manual-total"), d.manual.total, { prefix: "\u5408\u8ba1 " + dashCurrencySymbol(), decimals: 2 });
   }
   if (d.commission) {
     animateValue(document.getElementById("commission-count"), d.commission.count, { suffix: " \u7b14" });
-    animateValue(document.getElementById("commission-total"), d.commission.total, { prefix: "\u5408\u8ba1 $", decimals: 2 });
+    animateValue(document.getElementById("commission-total"), d.commission.total, { prefix: "\u5408\u8ba1 " + dashCurrencySymbol(), decimals: 2 });
   }
   if (d.winLoss) {
     const v = Number(d.winLoss.total || 0);

@@ -65,7 +65,8 @@ test("收款户与单据一致 / 不符、识别中：按选中的户和 OCR 结
   const parts = loadRefNoteParts({ banks });
   const flags = { tx_type: "DEPOSIT", amount: 10, ocr_amount: "10.00", ocr_account: "1225830", attachment_url: "u", ocr_attachment_url: "u", ocr_status: "done" };
   assert.ok(texts(parts(row("R", 1), flags).html).includes("info:收款户与单据一致"));
-  assert.ok(texts(parts(row("R", 2), flags).html).some((t) => t.startsWith("bad:收款户不符")));
+  // 对不上是「请人看一眼」，琥珀（warn）；红色（bad）只给拦住审批的错误。
+  assert.ok(texts(parts(row("R", 2), flags).html).some((t) => t.startsWith("warn:收款户不符")));
   const fresh = { tx_type: "DEPOSIT", attachment_url: "new", ocr_attachment_url: "", ocr_status: "" };
   assert.deepEqual(texts(parts(row(""), fresh).html), ["info:单据识别中…"]);
   assert.deepEqual(texts(loadRefNoteParts({ ocrRunning: false })(row(""), fresh).html), [], "队列不在跑不挂");

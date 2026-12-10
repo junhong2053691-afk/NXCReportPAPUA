@@ -42,6 +42,16 @@ test("单据收款账号比对：只比数字、忽略前导 0；少于 5 位不
   assert.equal(sameSlipAccount("", ""), false);
 });
 
+test("网银回执 13 位账号（3 位分行号 + 10 位户口号）对得上短信 / 渠道资料里的 10 位", () => {
+  assert.equal(sameSlipAccount("9680001356089", "0001356089"), true);
+  assert.equal(sameSlipAccount("1356089", "9680001356089"), true, "两边顺序无所谓、渠道资料没补零也认");
+  assert.equal(sameSlipAccount("9680001356089", "9680001356089"), true);
+  assert.equal(sameSlipAccount("9680001356089", "0001356088"), false);
+  assert.equal(sameSlipAccount("9680001356089", "9690001356089"), false, "两边都是 13 位时分行号也要一样");
+  assert.equal(sameSlipAccount("968000135608", "0001356089"), false, "12 位不当成带分行号");
+  assert.equal(sameSlipAccount("9680000001234", "1234"), false, "另一边太短照样不认");
+});
+
 test("按单据收款账号找户口：恰好一个对上才返回", () => {
   const list = [
     { id: 1, account_number: "0001393052" },

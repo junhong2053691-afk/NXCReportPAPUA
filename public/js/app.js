@@ -58,9 +58,11 @@ async function api(url, opts = {}) {
   if (!_bg) progressStart();
   try {
     // headers 放在展开之后：以前 ...fetchOpts 在后，调用方传 headers 时会把 Content-Type 冲掉。
+    // body 是 FormData（接单区提现带付款回单）时不写 Content-Type：浏览器要自己带上 multipart 的 boundary。
+    const isForm = typeof FormData !== "undefined" && fetchOpts.body instanceof FormData;
     const res = await fetch(url, {
       ...fetchOpts,
-      headers: companyHeaders({ "Content-Type": "application/json", ...(fetchOpts.headers || {}) }),
+      headers: companyHeaders({ ...(isForm ? {} : { "Content-Type": "application/json" }), ...(fetchOpts.headers || {}) }),
     });
     // 必须在 res.json() 之前：401 的 body 只是 {error:"请先登录"}，读它没有意义。
     // cancelled 标记复用了各页面脚本已有的 `if (e && e.cancelled) return;` 约定，

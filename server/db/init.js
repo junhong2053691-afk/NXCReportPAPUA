@@ -396,6 +396,15 @@ function migrate(database) {
   } catch (e) {
     console.warn("[db] bank_ledger slip_ref:", e.message);
   }
+  // 按「公司 + 平台单号」找流水（接单区每张提现的已付、拆分汇总、审批查重）。没有这条复合索引时 SQLite
+  // 会挑 idx_ledger_fee_of(company_id, …) 只按公司前缀走，等于每张单都扫一遍本公司全部流水——
+  // 2026-12-09 极限压测：积压 600 多张、流水才 4000 行，接单区列表就把事件循环卡到 0.8 秒，流水越积越慢。
+  // （OCR 挑单那条 idx_bank_pending_state_type 在 bank_tx_pending 建表之后。）
+  try {
+    ensureIndex(database, "idx_ledger_company_tx", "CREATE INDEX idx_ledger_company_tx ON bank_ledger(company_id, tx_id)");
+  } catch (e) {
+    console.warn("[db] lookup indexes:", e.message);
+  }
   try {
     // Migrate helper rows created by the old withdraw-split flow. The marker
     // keeps ordinary CASH IN rows and manual transfer mirrors unchanged.
@@ -479,6 +488,11 @@ function migrate(database) {
     )`);
     database.exec(
       "CREATE INDEX IF NOT EXISTS idx_bank_pending_state ON bank_tx_pending(company_id, state)"
+    );
+    // OCR 挑单（services/slipOcr.js 的 pickRows）不带 company_id，上面那条用不上，每来一张单就全表扫一次
+    // ——这张表只增不减（2026-12-09 极限压测发现）。
+    database.exec(
+      "CREATE INDEX IF NOT EXISTS idx_bank_pending_state_type ON bank_tx_pending(state, tx_type, id)"
     );
     ensureColumn(database, "bank_tx_pending", "approved_entry_time", "TEXT NOT NULL DEFAULT ''");
     ensureColumn(database, "bank_tx_pending", "approved_at", "TEXT");

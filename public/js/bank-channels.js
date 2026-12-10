@@ -815,7 +815,7 @@
       return rows;
     }
     const order = usableBanks();
-    panel.innerHTML = `<div class="bk-channel-list${searching ? " is-searching" : ""}" id="bk-channel-list" role="list" aria-label="Payment channel list"><div class="bk-channel-list-head" aria-hidden="true"><span class="bk-col-order">排序</span><span class="bk-col-channel">BANK BRANCH / NAME</span><span class="bk-col-info">ACCOUNT</span><span class="bk-col-balance">BALANCE / COUNT / TOTAL OUTFLOW</span><span class="bk-col-actions">操作</span></div>${rows.map((b) => bankDirectoryRowHtml(b, order.findIndex((x) => x.id === b.id), !searching)).join("")}</div>`;
+    panel.innerHTML = `<div class="bk-channel-list${searching ? " is-searching" : ""}" id="bk-channel-list" role="list" aria-label="Payment channel list" data-scroll-min="1004"><div class="bk-channel-list-head" aria-hidden="true"><span class="bk-col-order">排序</span><span class="bk-col-channel">BANK BRANCH / NAME</span><span class="bk-col-info">ACCOUNT</span><span class="bk-col-balance">BALANCE / COUNT / TOTAL OUTFLOW</span><span class="bk-col-actions">操作</span></div>${rows.map((b) => bankDirectoryRowHtml(b, order.findIndex((x) => x.id === b.id), !searching)).join("")}</div>`;
     return rows;
   }
 

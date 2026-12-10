@@ -72,7 +72,7 @@ function bankSelectOptionsHtml(banks, labelOf, selected) {
   ).join("");
 }
 
-// 单据 OCR 读出的收款账号（「to BSP 0001393052」）和渠道的 account_number 是不是同一个户口。
+// 单据 OCR 读出的收款账号（「to BSP 0001393052」/ 网银「Account Number : 9680001356089」）和渠道的 account_number 是不是同一个户口。
 // 只比数字、去掉前导 0（单据上补零、渠道资料里可能没补）；少于 SLIP_ACCOUNT_MIN_DIGITS 位不认——
 // OCR 读出半截号码时宁可不认，也别碰巧对上一个短号。
 const SLIP_ACCOUNT_MIN_DIGITS = 5;
@@ -80,9 +80,20 @@ function slipAccountKey(v) {
   const key = String(v == null ? "" : v).replace(/\D/g, "").replace(/^0+/, "");
   return key.length >= SLIP_ACCOUNT_MIN_DIGITS ? key : "";
 }
+// BSP 网银回执上的账号是 13 位 = 3 位分行号 + 10 位户口号（9680001356089），短信 / 渠道资料常只写 10 位
+// （0001356089）：一边恰好 13 位、另一边不到 10 位时，拿 13 位的后 10 位和另一边补零到 10 位再比一次。
+const BSP_BRANCH_DIGITS = 3;
+const BSP_ACCOUNT_DIGITS = 10;
+function withoutBspBranch(long, short) {
+  const l = String(long == null ? "" : long).replace(/\D/g, "");
+  const s = String(short == null ? "" : short).replace(/\D/g, "");
+  if (l.length !== BSP_BRANCH_DIGITS + BSP_ACCOUNT_DIGITS || !s || s.length > BSP_ACCOUNT_DIGITS) return false;
+  return Boolean(slipAccountKey(s)) && l.slice(BSP_BRANCH_DIGITS) === s.padStart(BSP_ACCOUNT_DIGITS, "0");
+}
 function sameSlipAccount(a, b) {
   const x = slipAccountKey(a);
-  return Boolean(x) && x === slipAccountKey(b);
+  if (!x) return false;
+  return x === slipAccountKey(b) || withoutBspBranch(a, b) || withoutBspBranch(b, a);
 }
 // 充值单按单据收款账号预选 BANK（CONTEXT.md「单据 REF」→ 收款户预选）：banks 只传运营中的户。
 // 恰好一个户对得上才返回它；对不上或对上多个（资料重复）都返回 null，交给员工自己选。

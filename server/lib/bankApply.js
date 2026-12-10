@@ -10,6 +10,8 @@ const {
 const { SQL_OPERATING, isBanned } = require("./bankLifecycle");
 const { formatWallClock, todayKey, localMidnightUtc, shiftDateKey } = require("./dates");
 const { cleanLedgerName } = require("./displayName");
+const { notifyPendingChanged } = require("./pendingEvents");
+const { heldCentsForBank, refHeldBy } = require("./approvalHolds");
 const { isDemoTenant } = require("./readConfig");
 const {
   LEDGER_FIELDS,
@@ -355,15 +357,21 @@ function feeFor(db, companyId) {
 // 余额 = 页面显示 / 超上限报警同一个数（displayBalanceForAccount，今天）：问的是「户口里现在有没有这么多钱」。
 // 预检（回写盘方之前）和写账事务里各调一次，两次之间别的审批用掉的钱也拦得住。
 // transfers = 这次从这户转出几笔（拆分调钱同户口多行就是多笔，每笔各扣一次手续费），amount 是它们的合计。
-function assertCanPayFromBank(db, companyId, bank, amount, transfers = 1) {
+// selfTxId = 这次审批的平台单号：别的审批正在回写盘方、已经占住的钱（lib/approvalHolds.js）不能再用，
+// 自己的占位不算。不传（非审批的调用）就扣掉所有占位。
+function assertCanPayFromBank(db, companyId, bank, amount, transfers = 1, selfTxId = "") {
   const feeCents = cents(feeFor(db, companyId)) * Math.max(1, Number(transfers) || 1);
   const needCents = cents(money(amount)) + feeCents;
-  const haveCents = cents(displayBalanceForAccount(db, bank));
+  const balanceCents = cents(displayBalanceForAccount(db, bank));
+  const heldCents = heldCentsForBank(companyId, bank.id, selfTxId);
+  const haveCents = balanceCents - heldCents;
   if (haveCents >= needCents) return;
   const f = (c) => (c / 100).toFixed(2);
   throw Object.assign(
     new Error(
-      `${bankAccLabel(bank)} 余额 ${f(haveCents)}，不够付 ${f(needCents)}`
+      `${bankAccLabel(bank)} 余额 ${f(balanceCents)}`
+      + (heldCents ? `（其中 ${f(heldCents)} 正被别的提现审批占用，可用 ${f(haveCents)}）` : "")
+      + `，不够付 ${f(needCents)}`
       + (feeCents ? `（含手续费 ${f(feeCents)}）` : "")
       + "。先审批充值或调钱进来"
     ),
@@ -372,7 +380,7 @@ function assertCanPayFromBank(db, companyId, bank, amount, transfers = 1) {
 }
 
 // 拆分调钱一批的自付行按户口合并后逐户过闸：该户本批金额之和 + 行数 × 手续费 ≤ 余额。
-function assertSplitSelfRowsPayable(db, companyId, selfRows) {
+function splitSelfRowsByBank(selfRows) {
   const byBank = new Map();
   for (const row of selfRows || []) {
     const hit = byBank.get(row.bank.id) || { bank: row.bank, cents: 0, count: 0 };
@@ -380,8 +388,12 @@ function assertSplitSelfRowsPayable(db, companyId, selfRows) {
     hit.count += 1;
     byBank.set(row.bank.id, hit);
   }
-  for (const { bank, cents: c, count } of byBank.values()) {
-    assertCanPayFromBank(db, companyId, bank, c / 100, count);
+  return byBank;
+}
+
+function assertSplitSelfRowsPayable(db, companyId, selfRows, selfTxId = "") {
+  for (const { bank, cents: c, count } of splitSelfRowsByBank(selfRows).values()) {
+    assertCanPayFromBank(db, companyId, bank, c / 100, count, selfTxId);
   }
 }
 
@@ -633,24 +645,47 @@ function enqueuePendingTx(db, companyId, mappedTxs) {
      WHERE company_id = ? AND tx_id = ? AND state = 'pending' AND platform_status IN ('PENDING', 'PROCESSING')`
   );
   const refreshAmount = db.prepare("UPDATE bank_tx_pending SET amount = ? WHERE company_id = ? AND tx_id = ?");
+  // 先读一次这张单在队里的样子，下面每一步只在它说「会变」时才发写语句（2026-12-10）：快线每轮把当天全部完成单送进来，
+  // 以前每张都无条件跑 UPDATE / INSERT OR IGNORE（各自一个隐式事务），3300 张一轮约 0.7 秒、随单量线性涨。
+  // 结果和以前逐条照跑完全一样：每个判断都是下面那条写语句自己的 WHERE。库里没有这张单时（本地删过）照旧插回来。
+  const current = db.prepare(
+    "SELECT state, platform_status, attachment_url FROM bank_tx_pending WHERE company_id = ? AND tx_id = ?"
+  );
+  const REOPENABLE_STATES = new Set(["skipped", "expired", "deleted", "rejected"]);
+  const PLATFORM_OPEN_STATUSES = new Set(["PENDING", "PROCESSING"]);
   let n = 0;
+  // 接单区推送（lib/pendingEvents.js）：新单、换图、升级成 COMPLETED、放回待处理都要让页面 / OCR 马上看一眼。
+  let touched = false;
   for (const t of mappedTxs) {
     if (!t?.id) continue;
     const typ = String(t.type || "").toUpperCase();
     if (typ !== "DEPOSIT" && typ !== "WITHDRAW") continue;
     const platformStatus = String(t.status || "").trim().toUpperCase() || "COMPLETED";
     if (platformStatus !== "COMPLETED" && platformStatus !== "PENDING") continue;
-    if (platformStatus === "COMPLETED") {
-      reopenPlatformCompletedPending(db, companyId, t.id);
-      // 只有「平台待审时就进队、还在待处理」的单才可能金额过时；只对它们查已付（大多数单一条 SQL 就过）。
-      const early = earlyPending.get(companyId, t.id);
-      if (early && cents(early.amount) !== cents(t.amount) && paidCentsForTx(db, companyId, t.id) === 0) {
-        refreshAmount.run(money(t.amount), companyId, t.id);
+    const cur = current.get(companyId, t.id);
+    const curOpen = Boolean(cur) && PLATFORM_OPEN_STATUSES.has(String(cur.platform_status || ""));
+    // 已经是 COMPLETED 的：放回 / 改金额 / 标完成三步的 WHERE 都不会命中，整段跳过。
+    // 不是 COMPLETED 的（PENDING / PROCESSING / 老数据空串 / REJECTED / CANCELLED）照以前的顺序走。
+    if (platformStatus === "COMPLETED" && cur && String(cur.platform_status || "") !== "COMPLETED") {
+      // 放回待处理只认「盘方还没结果、本地已关掉」的单（reopenPlatformCompletedPending 自己还会再查一遍）。
+      const reopened = curOpen && REOPENABLE_STATES.has(String(cur.state || "")) && reopenPlatformCompletedPending(db, companyId, t.id);
+      if (reopened) touched = true;
+      else {
+        // 只有「平台待审时就进队、还在待处理」的单才可能金额过时；只对它们查已付（大多数单一条 SQL 就过）。
+        // 刚放回来的单 platform_status 已经是 COMPLETED，和以前一样不走这一步。
+        const early = curOpen ? earlyPending.get(companyId, t.id) : null;
+        if (early && cents(early.amount) !== cents(t.amount) && paidCentsForTx(db, companyId, t.id) === 0) {
+          refreshAmount.run(money(t.amount), companyId, t.id);
+          touched = true;
+        }
+        if (markCompleted.run(companyId, t.id).changes) touched = true;
       }
-      markCompleted.run(companyId, t.id);
     }
     const attachment = String(t.attachment_url || "").trim();
-    if (attachment) refreshAttachment.run(attachment, companyId, t.id, attachment);
+    if (attachment && cur && String(cur.attachment_url ?? "") !== attachment) {
+      if (refreshAttachment.run(attachment, companyId, t.id, attachment).changes) touched = true;
+    }
+    if (cur) continue; // 已在队里：下面的 INSERT OR IGNORE 本来就什么都不做
     const logged = db.prepare("SELECT 1 FROM bank_balance_log WHERE tx_id = ?").get(t.id);
     if (logged) continue;
     const txTime = normalizeSqlDateTime(t.created_at) || nowSql();
@@ -667,6 +702,7 @@ function enqueuePendingTx(db, companyId, mappedTxs) {
     );
     if (info.changes) n += 1;
   }
+  if (n || touched) notifyPendingChanged(companyId, n ? "enqueued" : "updated");
   return n;
 }
 
@@ -827,7 +863,7 @@ function prepareApproval(db, companyId, txId, body) {
       );
     }
     // 自付户口余额不够付（含每行手续费）就拦：拆分第一批会回写盘方，必须在那之前（docs/adr/0001）。
-    assertSplitSelfRowsPayable(db, companyId, splitSelfRows);
+    assertSplitSelfRowsPayable(db, companyId, splitSelfRows, pending.tx_id);
   }
 
   // 调钱 / 本户两种模式的户口与 C STATUS 预检。与下面 runAtomic 里的检查同条件（那边照旧再查一遍）；
@@ -846,7 +882,15 @@ function prepareApproval(db, companyId, txId, body) {
         .get(helpBankId, companyId);
       if (!bank) throw Object.assign(new Error("银行账户无效、已封禁或已归档"), { status: 400 });
     }
-  } else if (mode !== "help_split" && mode !== "redeposit") {
+  }
+  // 回写盘方期间要占住的户口金额（lib/approvalHolds.js，routes/banks.js 预检一过就占）：提现「本户」和拆分自付行。
+  const holdBanks = [];
+  if (mode === "help_split") {
+    const feeCents = cents(feeFor(db, companyId));
+    for (const { bank, cents: c, count } of splitSelfRowsByBank(splitSelfRows).values()) {
+      holdBanks.push([bank.id, c + feeCents * count]);
+    }
+  } else if (mode !== "help" && mode !== "redeposit") {
     const bankId = Number(body.bank_account_id);
     if (!bankId) throw Object.assign(new Error("请选择银行账户"), { status: 400 });
     const bank = db
@@ -855,7 +899,8 @@ function prepareApproval(db, companyId, txId, body) {
     if (!bank) throw Object.assign(new Error("银行账户无效、已封禁或已归档"), { status: 400 });
     // 提现从这个户付出去：余额不够付「金额 + 手续费」在回写盘方之前就拦下。
     if (String(pending.tx_type || "").toUpperCase() === "WITHDRAW") {
-      assertCanPayFromBank(db, companyId, bank, pending.amount);
+      assertCanPayFromBank(db, companyId, bank, pending.amount, 1, pending.tx_id);
+      holdBanks.push([bank.id, cents(money(pending.amount)) + cents(feeFor(db, companyId))]);
     }
   }
 
@@ -866,10 +911,23 @@ function prepareApproval(db, companyId, txId, body) {
   const slipRef = isWithdraw
     ? (mode === "redeposit" ? "" : optionalSlipRef(body.slip_ref === undefined ? pending.slip_ref : body.slip_ref))
     : requiredSlipRefForApproval(db, pending, mode, body.slip_ref);
+  // 同一个 REF 正在另一张单的审批里回写盘方（还没写进流水，上面查不到）：撞上就在回写之前拦下，
+  // 否则两张单都会在盘方上分（lib/approvalHolds.js）。
+  const holdRef = isWithdraw ? "" : slipRef;
+  const refHolder = refHeldBy(companyId, holdRef, pending.tx_id);
+  if (refHolder) {
+    throw Object.assign(
+      new Error(`REF ${holdRef} 正在平台单 ${refHolder} 的审批里提交，同一张单据不能入账两次`),
+      { status: 409, code: "SLIP_REF_DUPLICATE", conflict_tx_id: refHolder }
+    );
+  }
 
   // 这次审批会不会把单关掉：拆分调钱只有付满那一批才关，别的模式一次关。
   const closes = mode === "help_split" ? paidCents + splitBatchCents >= cents(pending.amount) : true;
-  return { pending, mode, remark, paidCents, entryTime, splitRows, splitSelfRows, splitBatchCents, closes, slipRef };
+  return {
+    pending, mode, remark, paidCents, entryTime, splitRows, splitSelfRows, splitBatchCents, closes, slipRef,
+    hold: { ref: holdRef, banks: holdBanks },
+  };
 }
 
 function approvePendingTx(db, companyId, txId, body, actor) {
@@ -892,6 +950,8 @@ function approvePendingTx(db, companyId, txId, body, actor) {
         approve_mode: modeName,
         transfer_group_id: transferGroupId,
         generated_ledger_ids: ledgers.map((row) => row.id),
+        // 随审批发给盘方的付款回单张数（routes/banks.js 写，lib/payoutSlips.js）。图本身不存。
+        ...(Number(body.payout_slip_count) > 0 ? { payout_slips: Number(body.payout_slip_count) } : {}),
       },
       refs: pendingRefs(saved, ledgers),
     });
@@ -909,7 +969,7 @@ function approvePendingTx(db, companyId, txId, body, actor) {
       const splitParts = splitSelfRows.length + splitRows.length;
       const ledgers = [];
       // 写账事务里再判一次（预检之后别的审批可能已经用掉这些户的钱）。
-      assertSplitSelfRowsPayable(db, companyId, splitSelfRows);
+      assertSplitSelfRowsPayable(db, companyId, splitSelfRows, pending.tx_id);
       splitSelfRows.forEach((row, index) => {
         const selfLedger = insertLedger(db, {
           bank_account_id: row.bank.id,
@@ -1062,7 +1122,7 @@ function approvePendingTx(db, companyId, txId, body, actor) {
 
     const isDep = pending.tx_type === "DEPOSIT";
     // 写账事务里再判一次：预检之后别的审批可能已经用掉这户的钱。
-    if (!isDep) assertCanPayFromBank(db, companyId, bank, pending.amount);
+    if (!isDep) assertCanPayFromBank(db, companyId, bank, pending.amount, 1, pending.tx_id);
     const ledger = insertLedger(db, {
       bank_account_id: bankId,
       company_id: companyId,
@@ -1768,7 +1828,34 @@ function pendingCounts(db, companyId) {
     pending_tx: tx,
     skipped_tx: skipped,
     total: tx,
+    pending_sig: pendingTxSignature(db, companyId),
   };
+}
+
+// 接单区「要不要重拉」的指纹（2026-12-02）：以前页面只在待审单数变了才重拉，一进一出、
+// OCR 识别完、盘方状态变了、单据换图都要等 30 秒兜底才看得到。指纹覆盖接单区每行显示会变的字段，
+// 一变就重拉。待审单通常只有几十张，每次轮询现算即可。
+function pendingTxSignature(db, companyId) {
+  try {
+    return pendingTxSignatureRaw(db, companyId);
+  } catch (e) {
+    // 指纹算不出来不能连累计数与来单报警；返回 null，页面退回「比单数 + 30 秒兜底」。
+    return null;
+  }
+}
+function pendingTxSignatureRaw(db, companyId) {
+  const row = db
+    .prepare(
+      `SELECT COUNT(*) AS n, group_concat(part, '|') AS s FROM (
+         SELECT id || ':' || COALESCE(platform_status, '') || ':' || COALESCE(ocr_status, '') || ':' ||
+                COALESCE(ocr_at, '') || ':' || COALESCE(slip_ref, '') || ':' || COALESCE(slip_ref_source, '') || ':' ||
+                COALESCE(attachment_url, '') || ':' || COALESCE(amount, '') AS part
+         FROM bank_tx_pending WHERE company_id = ? AND state = 'pending' ORDER BY id
+       )`
+    )
+    .get(companyId);
+  if (!row || !row.n) return "0";
+  return row.n + ":" + require("crypto").createHash("sha1").update(String(row.s || "")).digest("hex").slice(0, 16);
 }
 
 module.exports = {
@@ -1809,6 +1896,7 @@ module.exports = {
   ADJUSTMENT_STATUS,
   adjustBankBalance,
   pendingCounts,
+  pendingTxSignature,
   platformTxTypeForLedger,
   reopenPendingForLedger,
   restoreConflictForDeleted,

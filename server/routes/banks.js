@@ -37,6 +37,7 @@ const {
   adjustBankBalance,
   assertNotSelfCStatus,
   pendingCounts,
+  pendingTxSignature,
   bankAccLabel,
   nowSql,
   normalizeSqlDateTime,
@@ -61,6 +62,7 @@ const { setLiveReceiving } = require("../lib/bankLiveReceiving");
 const { crossCompanyPending } = require("../lib/crossCompanyPending");
 const { appealDeposits } = require("../lib/appealExport");
 const { fetchReceipt } = require("../lib/pendingReceipt");
+const { createPendingStreamHub } = require("../lib/pendingStream");
 const { isSlipOcrRunning } = require("../services/slipOcr");
 const {
   savePendingSlipRef,
@@ -74,7 +76,12 @@ const {
   completeOnPlatform,
   rejectOnPlatform,
   isPlatformWritebackInflight,
+  isWritebackEnabled,
+  platformCompletedCloseProblem,
+  PLATFORM_OPEN,
 } = require("../lib/platformPending");
+const { readApprovalRequest, readSingleSlip, payoutSlipsRequired, assertPayoutSlips } = require("../lib/payoutSlips");
+const { placeHold } = require("../lib/approvalHolds");
 
 const WRITEBACK_INFLIGHT_MSG = "这张单正在提交到平台，请等它完成再操作";
 const { requireAdmin } = require("../middleware");
@@ -412,6 +419,8 @@ router.get("/pending-counts", (req, res) => {
   const db = getDb();
   const cid = companyId(req);
   const counts = pendingCounts(db, cid);
+  // ?lite=1：交易页接单区每 2 秒的快轮询只要计数和指纹，不算余额报警（app.js 每 8 秒那一轮照算）。
+  if (req.query.lite === "1") return res.json(counts);
   let overLimit = [];
   try {
     overLimit = overLimitAccounts(db, cid);
@@ -420,6 +429,13 @@ router.get("/pending-counts", (req, res) => {
     console.warn("[banks] over-limit:", e.message);
   }
   res.json({ ...counts, over_limit: overLimit });
+});
+
+// 接单区推送流（lib/pendingStream.js）：交易页开一条长连接，本公司接单区指纹一变就推一行，
+// 页面收到再照旧拉 /pending-counts?lite=1。只推指纹、不推数据。
+const pendingStreamHub = createPendingStreamHub({ signatureOf: (cid) => pendingTxSignature(getDb(), cid) });
+router.get("/pending-stream", (req, res) => {
+  pendingStreamHub.attach(req, res, companyId(req));
 });
 
 // 跨公司来单提醒（public/js/cross-company-alerts.js）。这是 /api/banks 里唯一跨公司读的端点：
@@ -432,7 +448,15 @@ router.get("/pending-tx/all-companies", (req, res) => {
 router.get("/pending-tx", (req, res) => {
   const cid = companyId(req);
   const db = getDb();
-  const rows = listPendingTx(db, cid);
+  // payout_slip_required：这张提现审批时要回写盘方，必须附付款回单（lib/payoutSlips.js；REDEP 例外由页面按模式处理）。
+  const writeback = isWritebackEnabled(db, cid);
+  const rows = listPendingTx(db, cid).map((r) => ({
+    ...r,
+    payout_slip_required:
+      writeback && PLATFORM_OPEN.has(String(r.platform_status || "").toUpperCase()) && payoutSlipsRequired(r, "", true),
+    // 直连开着、盘方已完成的单不能驳回（platformCompletedCloseProblem）：页面据此不画驳回按钮。
+    reject_blocked: writeback && String(r.platform_status || "").toUpperCase() === "COMPLETED",
+  }));
   // ocr_running：接单区据此决定挂不挂「单据识别中…」（services/slipOcr.js）。
   // transfer_fee：提现行显示「实际转出 = 金额 + 手续费」、余额够不够（CONTEXT.md「半自动提现」）。
   res.json({ rows, count: rows.length, ocr_running: isSlipOcrRunning(), transfer_fee: feeFor(db, cid) });
@@ -458,6 +482,28 @@ router.get("/pending-tx/:txId/receipt", async (req, res) => {
 
 // 接单区存单据 REF 草稿（lib/slipRef.js）。员工填完就存，换标签页 / 刷新不丢，
 // 两张待审单同 REF 的提示也靠它。不写审计：审批时 pending.approved 的审计带着最终的 REF。
+// 提现回单识别 REF（services/slipOcr.js 的 recognizeSlipImage，2026-12-08）：接单区选了付款回单就逐张发来，
+// 回 { ref, amount, account, ref_conf } 给页面填回执 REF / 比金额。图只在内存里识别、不存；只认本公司待处理的提现单。
+router.post("/pending-tx/:txId/payout-slip-ocr", async (req, res) => {
+  try {
+    const row = getDb()
+      .prepare("SELECT tx_type, state FROM bank_tx_pending WHERE company_id = ? AND tx_id = ?")
+      .get(companyId(req), String(req.params.txId || ""));
+    if (!row || row.state !== "pending") {
+      req.resume();
+      return res.status(404).json({ error: "找不到这张待处理的单" });
+    }
+    if (String(row.tx_type || "").toUpperCase() !== "WITHDRAW") {
+      req.resume();
+      return res.status(400).json({ error: "只有提现单的付款回单要识别", code: "PAYOUT_SLIP_INVALID" });
+    }
+    const slip = await readSingleSlip(req);
+    res.json(await require("../services/slipOcr").recognizeSlipImage(slip.buf));
+  } catch (e) {
+    res.status(e.status || 500).json({ error: e.message || "回单识别失败", code: e.code });
+  }
+});
+
 router.put("/pending-tx/:txId/slip-ref", (req, res) => {
   try {
     const row = savePendingSlipRef(getDb(), companyId(req), req.params.txId, (req.body || {}).slip_ref);
@@ -481,19 +527,29 @@ function actorName(actor) {
 // 盘方确认之前本地一分钱不入账；盘方确认之后本地写账失败（极少见：两次之间户口被封了），
 // 平台状态已记成 COMPLETED，员工改好再点审批就只写本地、不再回写。
 router.post("/pending-tx/:txId/approve", async (req, res) => {
+  let releaseHold = null;
   try {
     const db = getDb();
     const cid = companyId(req);
-    const body = req.body || {};
+    // 提现要带付款回单时是 multipart（payload + slip[]），否则照旧 JSON（lib/payoutSlips.js）。
+    const { body, slips } = await readApprovalRequest(req);
+    delete body.payout_slip_count; // 只由这里写，客户端带的不算
     const actor = actorFromRequest(req);
     const plan = prepareApproval(db, cid, req.params.txId, body);
+    // 预检一过马上占位（中间不能有 await）：回写盘方那段时间，别的审批不能再用这个 REF、这笔钱（lib/approvalHolds.js）。
+    releaseHold = placeHold(cid, plan.pending.tx_id, plan.hold);
     const problem = platformApprovalProblem(db, cid, plan.pending);
     if (problem) return res.status(409).json({ error: problem });
     // 拆分调钱第一批就回写：我方开始付钱了，盘方单要锁住，免得中途被客户取消 / 被驳回退款
     // （那样钱付出去了、会员钱包里的钱也回来了）。之后的批次平台已是 COMPLETED，不再回写。
-    const platform = needsPlatformWriteback(db, cid, plan.pending)
-      ? await completeOnPlatform(db, cid, plan.pending, actorName(actor))
+    const writeback = needsPlatformWriteback(db, cid, plan.pending);
+    // 提现回写盘方时必须附回单（REDEP 除外）：回单只能随这一次 update 发，审完补不了。
+    assertPayoutSlips(payoutSlipsRequired(plan.pending, plan.mode, writeback), slips);
+    const sendSlips = writeback && plan.mode !== "redeposit" ? slips : [];
+    const platform = writeback
+      ? await completeOnPlatform(db, cid, plan.pending, actorName(actor), { slips: sendSlips })
       : null;
+    if (platform && sendSlips.length) body.payout_slip_count = sendSlips.length;
     let result;
     try {
       result = approvePendingTx(db, cid, req.params.txId, body, actor);
@@ -504,6 +560,8 @@ router.post("/pending-tx/:txId/approve", async (req, res) => {
     res.json(platform ? { ...result, platform_status: platform.status, platform_via: platform.via } : result);
   } catch (e) {
     res.status(e.status || 500).json({ error: e.message, ...(e.code ? { code: e.code } : {}) });
+  } finally {
+    releaseHold?.();
   }
 });
 
@@ -515,12 +573,15 @@ router.post("/pending-tx/:txId/close-short", async (req, res) => {
     const db = getDb();
     const cid = companyId(req);
     const actor = actorFromRequest(req);
-    const reason = requireReason(req.body);
+    const { body, slips } = await readApprovalRequest(req);
+    const reason = requireReason(body);
     const { pending } = prepareCloseShort(db, cid, req.params.txId, reason);
     const problem = platformApprovalProblem(db, cid, pending, { allowClosed: true });
     if (problem) return res.status(409).json({ error: problem });
-    const platform = needsPlatformWriteback(db, cid, pending)
-      ? await completeOnPlatform(db, cid, pending, actorName(actor))
+    const writeback = needsPlatformWriteback(db, cid, pending);
+    assertPayoutSlips(payoutSlipsRequired(pending, "close_short", writeback), slips);
+    const platform = writeback
+      ? await completeOnPlatform(db, cid, pending, actorName(actor), { slips })
       : null;
     let row;
     try {
@@ -538,7 +599,8 @@ router.post("/pending-tx/:txId/close-short", async (req, res) => {
 // 驳回（PAPUA，2026-11-23 用户要求：接单区只有审批 / 驳回，按哪个盘方就跟着哪个）。
 // 顺序与审批一样「本地预检 → 盘方驳回 → 本地记账」：盘方确认之前本地不动。
 // 盘方上还没结果、但直连关着的单只记本地（盘方之后若审成完成，同步会把它放回待处理）；
-// 盘方已驳回 / 取消 / 已完成的单不再打盘方，直接记本地。
+// 盘方已驳回 / 取消的单不再打盘方，直接记本地。盘方已完成的单：直连开着时 409（2026-12-10 用户定，
+// platformCompletedCloseProblem），直连关着时照旧只记本地。
 router.post("/pending-tx/:txId/reject", async (req, res) => {
   try {
     const db = getDb();
@@ -550,6 +612,8 @@ router.post("/pending-tx/:txId/reject", async (req, res) => {
     // 原因选填（2026-11-27 用户要求：驳回只弹确认 / 取消，不填原因）；带了就照旧写进审计与盘方备注。
     const reason = optionalReason(req.body);
     const { pending } = prepareReject(db, cid, req.params.txId);
+    const closed = platformCompletedCloseProblem(db, cid, pending);
+    if (closed) return res.status(409).json({ error: closed, code: "PLATFORM_COMPLETED" });
     const platform = needsPlatformWriteback(db, cid, pending)
       ? await rejectOnPlatform(cid, pending, actorName(actor), reason)
       : null;
@@ -575,6 +639,12 @@ router.post("/pending-tx/:txId/skip", (req, res) => {
       return res.status(409).json({ error: WRITEBACK_INFLIGHT_MSG });
     }
     const reason = requireReason(req.body);
+    // 跳过和驳回同一条规矩：直连开着时盘方已完成的单不许只在本地关掉（页面已不调这个接口，接口还在）。
+    const target = getDb()
+      .prepare("SELECT * FROM bank_tx_pending WHERE company_id = ? AND tx_id = ? AND state = 'pending'")
+      .get(companyId(req), String(req.params.txId || ""));
+    const closed = target && platformCompletedCloseProblem(getDb(), companyId(req), target);
+    if (closed) return res.status(409).json({ error: closed, code: "PLATFORM_COMPLETED" });
     const row = skipPendingTx(getDb(), companyId(req), req.params.txId, actorFromRequest(req), reason);
     res.json({ row });
   } catch (e) {

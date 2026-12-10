@@ -3,7 +3,8 @@
 // 平台待审单直连（PAPUA，2026-11-18）。盘方文档 https://bapidoc.k3o58k.com/
 //
 // 公司开了 companies.platform_writeback 之后：
-//   1. 快线额外拉 status=PENDING 的 DEPOSIT / WITHDRAW（sync.js 的 syncPlatformPending），客户一建单
+//   1. 接单线（scheduler 每 1 秒，sync.js 的 runPendingIntake → syncPlatformPending，2026-12-02 起
+//      不再挂在快线后面）拉 status=PENDING 的 DEPOSIT / WITHDRAW，客户一建单
 //      就进接单区，不用等盘方后台有人审完（外部 API 不传 status 时只回 COMPLETED）；
 //   2. 员工在接单区审批一张「平台待审」的单时，先调盘方 /transactions/update 标 COMPLETED，
 //      盘方确认之后才写本地账（routes/banks.js）。
@@ -17,6 +18,7 @@
 
 const { apiCallOnce } = require("../services/platform");
 const { todayKey, shiftDateKey } = require("./dates");
+const { notifyPendingChanged } = require("./pendingEvents");
 const { PENDING_FIELDS, appendAuditEvent, pendingRefs, pickFields, runAtomic, systemActor } = require("./auditLog");
 
 const PLATFORM_CLOSED = new Set(["REJECTED", "CANCELLED"]);
@@ -127,12 +129,16 @@ function applyPlatformStatus(db, companyId, txId, status) {
     // 之前在接单区被跳过 / 过期 / 删掉、后来在盘方完成的单放回待处理（bankApply 里有详细理由）。
     // 延迟 require：bankApply 体量大，这里只在这一步用到它。
     const reopened = require("./bankApply").reopenPlatformCompletedPending(db, companyId, txId);
-    if (reopened) return reopened;
+    if (reopened) {
+      notifyPendingChanged(companyId, "status");
+      return reopened;
+    }
   }
   const row = db.prepare("SELECT * FROM bank_tx_pending WHERE company_id = ? AND tx_id = ?").get(companyId, txId);
   if (!row) return null;
   const autoSkip = PLATFORM_CLOSED.has(st) && row.state === "pending" && paidCents(db, companyId, row) === 0;
   if (row.platform_status === st && !autoSkip) return row;
+  notifyPendingChanged(companyId, "status"); // 接单区推送（lib/pendingEvents.js）；回滚了也只是让页面白看一眼
   return runAtomic(db, () => {
     if (autoSkip) {
       db.prepare(
@@ -174,18 +180,22 @@ function paidCents(db, companyId, row) {
 /**
  * 把一张平台待审单在盘方标成 COMPLETED。成功（或核实已完成）返回 { status: "COMPLETED", via }；
  * 否则抛带 status 的错误，本地什么都不写。调用方在盘方确认之后才写本地账。
+ * opts.slips：提现付款回单（lib/payoutSlips.js 整理过的 [{ buf, type, name }]），和 BO 一样
+ * 随这一次 update 以 `slip[]` 发出——盘方「已处理的单不能再改」，事后补不了。
  */
-async function completeOnPlatform(db, companyId, pending, actorName) {
+async function completeOnPlatform(db, companyId, pending, actorName, opts = {}) {
   const key = `${companyId}:${pending.tx_id}`;
   if (inflight.has(key)) throw httpError("这张单正在提交到平台，请稍候再看", 409);
   inflight.add(key);
   try {
     const remarks = `NXC Report${actorName ? " " + actorName : ""}`.slice(0, 100);
+    const files = (opts.slips || []).map((s) => ({ field: "slip[]", buf: s.buf, type: s.type, name: s.name }));
     const r = await apiCallOnce(
       UPDATE_MODULE,
       { id: pending.tx_id, status: "COMPLETED", remarks },
       companyId,
-      { timeoutMs: 20000 }
+      // 带图上传给长一点；仍只打一次。
+      { timeoutMs: files.length ? 60000 : 20000, files }
     );
     if (r.ok) {
       applyPlatformStatus(db, companyId, pending.tx_id, "COMPLETED");
@@ -295,6 +305,21 @@ async function reconcileVanishedPending(db, companyId, seenPendingIds, nowMs = D
   return { checked, changed };
 }
 
+/**
+ * 直连开着时，盘方已完成（会员已上分 / 已出款）的单不许在接单区驳回 / 跳过（2026-12-10 用户定）：
+ * 只记本地会留下「盘方有、账上没有」——极限压测里盘方后台先审完、员工再点驳回就是这样漏的。
+ * 回写路径早就这么拦（rejectOnPlatform 查到 COMPLETED 回 409），这里把「本地已经知道盘方完成」的那条路也拦上。
+ * 直连关着时队里的单本来全是已完成，不处理是员工的决定，照旧放行。返回要拦的原因，或 null。
+ */
+function platformCompletedCloseProblem(db, companyId, pending) {
+  if (!isWritebackEnabled(db, companyId)) return null;
+  if (normalizePlatformStatus(pending?.platform_status) !== "COMPLETED") return null;
+  const isDep = String(pending?.tx_type || "").toUpperCase() === "DEPOSIT";
+  return isDep
+    ? "平台上这张单已经完成（会员已上分），不能驳回；请审批入账（没有真钱进来就选 REDEP）"
+    : "平台上这张单已经完成（已出款），不能驳回；请审批入账";
+}
+
 function resetPlatformPendingState() {
   lastStatusCheck.clear();
   inflight.clear();
@@ -303,6 +328,7 @@ function resetPlatformPendingState() {
 module.exports = {
   PLATFORM_CLOSED,
   PLATFORM_OPEN,
+  platformCompletedCloseProblem,
   rejectOnPlatform,
   normalizePlatformStatus,
   isWritebackEnabled,

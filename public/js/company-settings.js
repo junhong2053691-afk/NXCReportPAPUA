@@ -77,7 +77,7 @@
       card.className = "card company-card";
       card.dataset.id = co.id;
       card.innerHTML =
-        '<div class="form-group"><label>显示名称</label><input data-f="name" value="' +
+        '<div class="form-group"><label>显示名称</label><input data-f="name" aria-label="显示名称" value="' +
         esc(co.name) +
         '"></div>' +
         '<p class="company-id-note">公司 ID：<code>' +
@@ -86,7 +86,7 @@
         '<div class="form-group"><label>API URL</label><input data-f="api_url"' + NO_FILL + ' value="' +
         esc(co.api_url) +
         '" placeholder="https://.../api/v1/index.php"></div>' +
-        '<div class="form-group"><label>Access ID</label><input data-f="access_id"' + NO_FILL + ' value="' +
+        '<div class="form-group"><label>Access ID</label><input data-f="access_id" aria-label="Access ID"' + NO_FILL + ' value="' +
         esc(co.access_id) +
         '"></div>' +
         '<div class="form-group"><label>Merchant ID</label><input data-f="merchant_id" inputmode="numeric"' + NO_FILL + ' value="' +

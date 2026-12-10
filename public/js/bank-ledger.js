@@ -1013,7 +1013,7 @@
   function refreshPendingBadge() {
     // 交易记录页没有接单区；角标与报警声 app.js 的 startBankPendingWatcher 在每一页都管着。
     if (IS_RECORDS) return Promise.resolve();
-    return api("/api/banks/pending-counts", { bg: true }).then((d) => {
+    return api("/api/banks/pending-counts?lite=1", { bg: true }).then((d) => {
       const total = Number(d.total || 0);
       const platformCount = Number(d.pending_tx || 0);
       if (typeof window.updateBankPendingBadge === "function") {
@@ -1022,13 +1022,79 @@
       if (typeof window.updatePlatformPendingSound === "function") {
         window.updatePlatformPendingSound(platformCount);
       }
-      maybeRefreshIntake(platformCount);
+      maybeRefreshIntake(platformCount, d.pending_sig);
       if (lastPendingTotal != null && total > lastPendingTotal) {
         showToast(`有 ${total} 笔待审批`, { tone: "warning" });
       }
       lastPendingTotal = total;
     }).catch(() => {});
   }
+
+  // ---- 接单区推送（服务端 lib/pendingStream.js，2026-12-08 提速）------------------------
+  // 开一条 GET /api/banks/pending-stream 长连接：服务端一发现本公司接单区指纹变了就推一行，这里马上
+  // 照旧走 refreshPendingBadge（拉计数 + 指纹 → maybeRefreshIntake）。用 fetch 读流而不是 EventSource：
+  // EventSource 带不了 X-Company-Id 头（每个标签页各管各的公司）。推送只是加速，2 秒轮询照跑兜底；
+  // 标签页在后台时定时器会被浏览器压慢，推送不受影响。服务端每 5 分钟主动断一次，这里自动重连。
+  let pendingStreamCtl = null;
+  let pendingStreamRetryMs = 1000;
+  let pushRefreshRunning = false;
+  let pushRefreshAgain = false;
+
+  function refreshPendingFromPush() {
+    if (pushRefreshRunning) {
+      pushRefreshAgain = true;
+      return;
+    }
+    pushRefreshRunning = true;
+    refreshPendingBadge().finally(() => {
+      pushRefreshRunning = false;
+      if (pushRefreshAgain) {
+        pushRefreshAgain = false;
+        refreshPendingFromPush();
+      }
+    });
+  }
+
+  function startPendingStream() {
+    if (IS_RECORDS || typeof window.fetch !== "function" || typeof window.TextDecoder !== "function") return;
+    if (pendingStreamCtl) pendingStreamCtl.abort();
+    const ctl = new AbortController();
+    pendingStreamCtl = ctl;
+    fetch("/api/banks/pending-stream", {
+      headers: companyHeaders({ Accept: "text/event-stream" }),
+      credentials: "same-origin",
+      cache: "no-store",
+      signal: ctl.signal,
+    })
+      .then(async (res) => {
+        if (!res.ok || !res.body || !res.body.getReader) throw new Error("HTTP " + res.status);
+        pendingStreamRetryMs = 1000;
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buf = "";
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+          let cut;
+          while ((cut = buf.indexOf("\n\n")) >= 0) {
+            const block = buf.slice(0, cut);
+            buf = buf.slice(cut + 2);
+            if (/^event: pending$/m.test(block)) refreshPendingFromPush();
+          }
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (pendingStreamCtl !== ctl || ctl.signal.aborted) return;
+        const wait = pendingStreamRetryMs;
+        pendingStreamRetryMs = Math.min(pendingStreamRetryMs * 2, 30000);
+        setTimeout(() => {
+          if (pendingStreamCtl === ctl) startPendingStream();
+        }, wait);
+      });
+  }
+
   let reasonModalResolve = null;
   let reasonModalLastFocus = null;
   let reasonModalOptional = false;
@@ -1104,10 +1170,14 @@
   // 不用再点按钮。2026-11-09 起电脑上**永远展开、不能折叠**（用户要求）。手机上不占页面：
   // 底栏「待处理」把同一个节点以全屏浮层打开（MOBILE_MQ），只有一份实现。
   //
-  // 刷新由 refreshPendingBadge（每 5 / 8 秒）驱动：平台单数一变就拉一次，
-  // 数字没变也每 INTAKE_FALLBACK_MS 补拉一次（一笔进一笔出时数字不变）。
+  // 刷新由 refreshPendingBadge（每 INTAKE_POLL_MS）驱动：服务端的接单区指纹 pending_sig
+  // （单数 + 每行会变的字段：盘方状态、OCR 结果、REF、单据图、金额）一变就拉一次。
+  // 2026-12-02 前只比单数、8 秒一轮——一进一出、OCR 识别完都要等 30 秒兜底才看得到。
+  // INTAKE_FALLBACK_MS 只兜指纹管不到的（例如别人拆分调钱付了一部分）。
+  const INTAKE_POLL_MS = 2000;
   const INTAKE_FALLBACK_MS = 30000;
   let intakeCounts = null; // 上次画进接单区的 [平台单数]
+  let intakeSig = null; // 上次拉接单区时服务端给的指纹
   let intakeLoadedAt = 0;
 
   function intakeZone() {
@@ -1141,10 +1211,14 @@
     const note = document.getElementById("bk-intake-empty");
     if (note) note.hidden = !empty;
   }
-  function maybeRefreshIntake(tx) {
-    const changed = !intakeCounts || intakeCounts[0] !== tx;
+  function maybeRefreshIntake(tx, sig) {
+    const changed = !intakeCounts || intakeCounts[0] !== tx || (sig != null && sig !== intakeSig);
     if (changed || Date.now() - intakeLoadedAt > INTAKE_FALLBACK_MS) {
-      loadPendingPanels({ background: true }).catch(() => {});
+      // 先记下指纹：拉取期间下一轮轮询看到同一个指纹就不再重复拉。
+      if (sig != null) intakeSig = sig;
+      loadPendingPanels({ background: true }).catch(() => {
+        intakeSig = null;
+      });
     }
   }
 
@@ -1878,12 +1952,13 @@
         // 单据刚进来、还在识别队列里：提示等几秒，免得员工手打一遍（手填的 OCR 就不再覆盖）。
         chip("info", "<span>单据识别中…</span>");
       }
+      // 对不上只是「请人看一眼」（审批时会再确认），用琥珀；红色留给拦住审批的错误（DESIGN.md「钱有方向」）。
       if (slipMismatches(tr, flags).amount) {
-        chip("bad", `<span>金额不符 · 单据</span> <b translate="no">PGK${esc(flags.ocr_amount)}</b>`);
+        chip("warn",`<span>金额不符 · 单据</span> <b translate="no">PGK${esc(flags.ocr_amount)}</b>`);
       }
       const mismatch = slipMismatches(tr, flags);
       if (mismatch.account) {
-        chip("bad", `<span>收款户不符 · 单据</span> <b translate="no">BSP ${esc(flags.ocr_account)}</b>`);
+        chip("warn", `<span>收款户不符 · 单据</span> <b translate="no">BSP ${esc(flags.ocr_account)}</b>`);
       } else if (mismatch.accountMatched) {
         chip("info", "<span>收款户与单据一致</span>");
       }
@@ -1897,7 +1972,9 @@
     if (r.tx_type !== "DEPOSIT" && r.tx_type !== "WITHDRAW") return "";
     const hint = r.tx_type === "DEPOSIT" ? "单据 REF" : "回执 REF（选填）";
     // 提示由 bindPendingTxRow 画（要看 BANK 下拉选了哪个户口）。
-    return `<label class="pend-ref"><span class="pend-ref-label">REF</span><input class="pend-ref-input mono" type="text" value="${esc(r.slip_ref || "")}" autocomplete="off" spellcheck="false" maxlength="60" placeholder="${hint}" aria-label="${hint}" translate="no"></label><span class="pend-ref-note" role="status" aria-live="polite"></span>`;
+    // 输入框不挂 translate="no"：引擎只译 placeholder / title / aria-label、绝不碰 value（I18N_ATTRS），
+    // 挂了反而让「单据 REF」「回执 REF（选填）」在 EN 下留中文。
+    return `<label class="pend-ref"><span class="pend-ref-label">REF</span><input class="pend-ref-input mono" type="text" value="${esc(r.slip_ref || "")}" autocomplete="off" spellcheck="false" maxlength="60" placeholder="${hint}" aria-label="${hint}"></label><span class="pend-ref-note" role="status" aria-live="polite"></span>`;
   }
   // error 不传就用这一行钉住的那条（tr.dataset.refError）：审批 / 存草稿被拦的原因要一直挂着，
   // 不能被下一轮后台刷新冲掉——冲掉时行高一缩一涨，就是演练里看到的「单子在跳」。改了 REF 才清。
@@ -2093,6 +2170,228 @@
       else if (!btn.classList.contains("is-loading")) openReceiptViewer(tr);
     });
   }
+  // ---- 提现付款回单（server/lib/payoutSlips.js，CONTEXT.md「提现回单」）--------------------------
+  // PAPUA 提现不再进 JK 后台：回单随审批那一次回写发给 JK（slip[]），审完补不了，所以要回写盘方的提现
+  // （行上 data-slip-required，服务端列表给的 payout_slip_required）**必须**附 1～5 张；REDEP 不要。
+  // 图只放在这一行的内存里（WeakMap），不进 localStorage、不上我们自己的服务器存档。服务端才是闸。
+  const PAYOUT_SLIP_MAX = 5;
+  const PAYOUT_SLIP_MAX_BYTES = 10 * 1024 * 1024;
+  const PAYOUT_SLIP_ACCEPT = "image/jpeg,image/png,image/webp,image/gif,image/bmp";
+  const payoutSlipFiles = new WeakMap();
+  // 文案里的「5」写死、不插变量：插了变量整句就不是字典 key，i18n 翻不了（i18n-coverage 会拦）。
+  const PAYOUT_SLIP_HINT = "附上付款回单（1～5 张），审批时一起发给 JK";
+  function payoutSlipsNeeded(tr) {
+    return Boolean(tr && tr.dataset.slipRequired === "1" && (tr.querySelector(".pend-mode")?.value || "bank") !== "redeposit");
+  }
+  function payoutSlipsOf(tr) {
+    return payoutSlipFiles.get(tr) || [];
+  }
+  // 选图入口只剩下面的缩略图条（2026-12-08 用户要求：操作格里「回单 0/5」按钮去掉）。
+  function syncPayoutSlipPick(tr) {
+    renderPayoutSlipStrip(tr);
+  }
+
+  // ---- 回单缩略图条 + 识别 REF（2026-12-08 用户要求）--------------------------------------------
+  // 提现行第二行 REF 右边那块空位：选好的回单一张张排开（点开看大图、× 单张删、＋ 再加，最多 5 张），
+  // 也能把图拖进来或 Ctrl+V 粘贴。每张新图发到 POST /pending-tx/:txId/payout-slip-ocr 识别一次（服务端只在
+  // 内存里认、不存图），认出的 REF 填进「回执 REF」——只在框是空的、或框里本来就是回单认出来的值时才填，
+  // 员工手改过的绝不覆盖。回单上读出的金额和这张单对不上时挂红字提醒，不拦审批。
+  const payoutSlipInfo = new WeakMap(); // File → { url, ocr: Promise, result, failed }
+  function payoutSlipInfoOf(file) {
+    let info = payoutSlipInfo.get(file);
+    if (!info) {
+      info = { url: URL.createObjectURL(file), ocr: null, result: null, failed: false };
+      payoutSlipInfo.set(file, info);
+    }
+    return info;
+  }
+  function payoutSlipStripHtml() {
+    return `<div class="pend-slip-strip" hidden>`
+      + `<input type="file" class="pend-slip-input" accept="${PAYOUT_SLIP_ACCEPT}" multiple hidden>`
+      + `<div class="pend-slip-thumbs"></div>`
+      + `<button type="button" class="pend-slip-add"><span class="pend-slip-add-plus" aria-hidden="true">+</span> <span class="pend-slip-add-text">添加付款回单</span></button>`
+      + `<span class="pend-slip-status" role="status" aria-live="polite"></span></div>`;
+  }
+  function renderPayoutSlipStrip(tr) {
+    const strip = tr?.querySelector(".pend-slip-strip");
+    if (!strip) return;
+    const needed = payoutSlipsNeeded(tr);
+    const files = payoutSlipsOf(tr);
+    strip.hidden = !needed;
+    strip.classList.toggle("is-empty", !files.length);
+    if (files.length) strip.classList.remove("is-missing");
+    strip.querySelector(".pend-slip-thumbs").innerHTML = files.map((f, i) => {
+      const info = payoutSlipInfoOf(f);
+      const state = info.failed ? " is-failed" : info.result ? "" : " is-reading";
+      return `<span class="pend-slip-thumb${state}"><a href="${esc(info.url)}" target="_blank" rel="noopener" title="${esc(f.name)}"><img src="${esc(info.url)}" alt="" translate="no"></a>`
+        + `<button type="button" class="pend-slip-del" data-i="${i}" aria-label="删除这张回单" title="删除这张回单">×</button></span>`;
+    }).join("");
+    const add = strip.querySelector(".pend-slip-add");
+    add.hidden = files.length >= PAYOUT_SLIP_MAX;
+    const addText = strip.querySelector(".pend-slip-add-text");
+    if (addText) addText.textContent = files.length ? "回单" : "添加付款回单";
+    add.title = files.length ? PAYOUT_SLIP_HINT : "点这里选图，也可以把图拖进来或 Ctrl+V 粘贴";
+    renderPayoutSlipStatus(tr);
+  }
+  function renderPayoutSlipStatus(tr) {
+    const status = tr.querySelector(".pend-slip-status");
+    if (!status) return;
+    const infos = payoutSlipsOf(tr).map(payoutSlipInfoOf);
+    const parts = [];
+    const ref = tr.querySelector(".pend-ref-input")?.value.trim() || "";
+    const hit = infos.find((i) => i.result?.ref)?.result;
+    if (infos.some((i) => i.ocr && !i.result && !i.failed)) parts.push(`<span data-tone="info">回单识别中…</span>`);
+    else if (hit && ref && ref === tr.dataset.refFromSlip) parts.push(`<span data-tone="info">已从回单填入 REF</span>`);
+    else if (hit && ref && ref.toUpperCase().replace(/[\s\-/]+/g, "") !== hit.ref) {
+      parts.push(`<span data-tone="warn"><span>与回单识别不同</span> <b translate="no">${esc(hit.ref)}</b></span>`);
+    } else if (!hit && infos.some((i) => i.result) && !ref) parts.push(`<span data-tone="warn">回单上没认出 REF，请手填</span>`);
+    // 金额：只在本户、没付过钱时比（拆分 / 已付一部分时一张回单本来就只是其中一批）。
+    const mode = tr.querySelector(".pend-mode")?.value || "bank";
+    const want = Math.round(Number(tr.dataset.pendingAmount || 0) * 100);
+    const off = mode === "bank" && Number(tr.dataset.paid || 0) === 0
+      ? infos.map((i) => i.result?.amount).find((a) => a && Math.round(Number(a) * 100) !== want)
+      : "";
+    if (off) parts.push(`<span data-tone="warn"><span>金额不符 · 回单</span> <b translate="no">PGK${esc(off)}</b></span>`);
+    status.innerHTML = parts.join(" ");
+  }
+  function ocrPayoutSlip(tr, file) {
+    const info = payoutSlipInfoOf(file);
+    if (info.ocr) return info.ocr;
+    const form = new FormData();
+    form.append("slip", file, file.name);
+    info.ocr = fetch(`/api/banks/pending-tx/${encodeURIComponent(tr.dataset.txid)}/payout-slip-ocr`, {
+      method: "POST",
+      headers: companyHeaders(),
+      body: form,
+    })
+      .then(async (res) => {
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        info.result = { ref: String(data.ref || ""), amount: String(data.amount || "") };
+      })
+      .catch(() => {
+        info.failed = true; // 识别不了（没开 OCR / 引擎冷却 / 网络）：不打扰，REF 照旧手填
+      })
+      .finally(() => {
+        if (payoutSlipsOf(tr).includes(file)) renderPayoutSlipStrip(tr);
+      });
+    return info.ocr;
+  }
+  // 按回单顺序取第一张认出 REF 的，填进回执 REF（框空着、或本来就是回单填的才动），填了照常存草稿。
+  function applyRefFromPayoutSlips(tr) {
+    const input = tr.querySelector(".pend-ref-input");
+    if (!input || !tr.isConnected) return;
+    const current = input.value.trim();
+    const fromSlip = tr.dataset.refFromSlip || "";
+    if (current && current !== fromSlip) return renderPayoutSlipStatus(tr);
+    const hit = payoutSlipsOf(tr).map((f) => payoutSlipInfoOf(f).result).find((r) => r && r.ref);
+    const next = hit ? hit.ref : fromSlip && current === fromSlip ? "" : current;
+    if (next !== current) {
+      input.value = next;
+      if (next) tr.dataset.refFromSlip = next;
+      else delete tr.dataset.refFromSlip;
+      tr.dataset.dirty = "1";
+      syncReceiptViewerRef(tr);
+      savePendingRef(tr);
+    }
+    renderPayoutSlipStatus(tr);
+  }
+  function refreshPayoutSlipOcr(tr) {
+    const files = payoutSlipsOf(tr);
+    Promise.all(files.map((f) => ocrPayoutSlip(tr, f))).then(() => {
+      // 识别期间员工又删 / 加了图：以最新那组为准（新加的那组会自己再跑一遍）。
+      if (payoutSlipsOf(tr) === files) applyRefFromPayoutSlips(tr);
+    });
+    renderPayoutSlipStrip(tr);
+  }
+  // 加图：追加到现有的后面（最多 5 张）；不是图 / 超过 10MB 的那几张不收，其余照收。
+  function addPayoutSlips(tr, list) {
+    const incoming = [...(list || [])];
+    if (!incoming.length || !payoutSlipsNeeded(tr)) return;
+    const current = payoutSlipsOf(tr);
+    const ok = [];
+    let problem = "";
+    for (const f of incoming) {
+      if (!/^image\/(jpeg|png|webp|gif|bmp)$/i.test(f.type || "")) problem = "回单只能是 JPG / PNG / WEBP / GIF / BMP 图片";
+      else if (f.size > PAYOUT_SLIP_MAX_BYTES) problem = "每张回单最多 10MB";
+      else if (current.length + ok.length >= PAYOUT_SLIP_MAX) problem = "回单最多 5 张";
+      else ok.push(f);
+    }
+    if (problem) showToast(problem, { tone: "error" });
+    if (!ok.length) return;
+    payoutSlipFiles.set(tr, current.concat(ok)); // 换成新数组：refreshPayoutSlipOcr 靠它认「是不是最新那组」
+    tr.dataset.dirty = "1"; // 选了图的行后台刷新绝不重画（图会丢）
+    syncPayoutSlipPick(tr);
+    refreshPayoutSlipOcr(tr);
+  }
+  function removePayoutSlip(tr, index) {
+    const files = payoutSlipsOf(tr).slice();
+    const [gone] = files.splice(index, 1);
+    if (!gone) return;
+    URL.revokeObjectURL(payoutSlipInfoOf(gone).url);
+    payoutSlipInfo.delete(gone);
+    payoutSlipFiles.set(tr, files);
+    tr.dataset.dirty = "1";
+    syncPayoutSlipPick(tr);
+    refreshPayoutSlipOcr(tr); // 删掉的正好是填 REF 的那张：换成下一张认出的，或清空
+  }
+  function bindPayoutSlipStrip(tr, slipInput) {
+    const strip = tr.querySelector(".pend-slip-strip");
+    if (!strip) return;
+    strip.querySelector(".pend-slip-add")?.addEventListener("click", () => slipInput?.click());
+    strip.addEventListener("click", (e) => {
+      const del = e.target.closest(".pend-slip-del");
+      if (del) removePayoutSlip(tr, Number(del.dataset.i));
+    });
+    strip.addEventListener("dragover", (e) => {
+      if (!payoutSlipsNeeded(tr)) return;
+      e.preventDefault();
+      strip.classList.add("is-drag");
+    });
+    strip.addEventListener("dragleave", () => strip.classList.remove("is-drag"));
+    strip.addEventListener("drop", (e) => {
+      e.preventDefault();
+      strip.classList.remove("is-drag");
+      addPayoutSlips(tr, e.dataTransfer?.files);
+    });
+    // 在这一行里 Ctrl+V 粘贴截图：剪贴板里有图才接管，纯文字照常粘进输入框。
+    tr.addEventListener("paste", (e) => {
+      const files = [...(e.clipboardData?.files || [])].filter((f) => /^image\//i.test(f.type || ""));
+      if (!files.length || !payoutSlipsNeeded(tr)) return;
+      e.preventDefault();
+      addPayoutSlips(tr, files);
+    });
+    // 员工手改了 REF：状态跟着变（不再说「已从回单填入」）。
+    tr.querySelector(".pend-ref-input")?.addEventListener("input", () => renderPayoutSlipStatus(tr));
+  }
+  // 缩略图条「＋」选图：追加到现有的后面。
+  function onPayoutSlipChange(tr, input) {
+    const files = [...(input.files || [])];
+    input.value = ""; // 同一张再选一次也要触发 change
+    addPayoutSlips(tr, files);
+  }
+  // 审批 / 结单的请求体：要带回单时发 multipart（payload + slip[]），否则照旧 JSON。
+  function pendingRequestBody(tr, body) {
+    const files = payoutSlipsNeeded(tr) ? payoutSlipsOf(tr) : [];
+    if (!files.length) return JSON.stringify(body);
+    const form = new FormData();
+    form.append("payload", JSON.stringify(body));
+    files.forEach((f) => form.append("slip[]", f, f.name));
+    return form;
+  }
+  // 要回单却没选：提示、闪一下缩略图条，焦点放到「添加付款回单」上。返回 true = 拦下了。
+  function blockMissingPayoutSlips(tr) {
+    if (!payoutSlipsNeeded(tr) || payoutSlipsOf(tr).length) return false;
+    showToast("请先附上付款回单（1～5 张），审批后就补不了", { tone: "error" });
+    const strip = tr.querySelector(".pend-slip-strip");
+    if (strip) {
+      strip.classList.remove("is-missing");
+      void strip.offsetWidth; // 连点两次也重新闪
+      strip.classList.add("is-missing");
+    }
+    tr.querySelector(".pend-slip-add")?.focus();
+    return true;
+  }
   function pendingTxRowHtml(r, defaultPendTime) {
     const isWd = r.tx_type === "WITHDRAW";
     const paid = pendingPaidOf(r);
@@ -2105,7 +2404,7 @@
     const modeOptions = partial
       ? '<option value="split">拆分调钱</option>'
       : `<option value="bank">本户</option>${cStatusInUse() ? '<option value="help">调钱</option>' : ""}<option value="split">拆分调钱</option><option value="redeposit">REDEP</option>`;
-    return `<tr data-txid="${esc(r.tx_id)}" data-tx-type="${esc(String(r.tx_type || "").toUpperCase())}" data-tx-time="${esc(r.tx_time || "")}" data-pending-amount="${esc(remaining)}" data-paid="${esc(paid)}" data-platform="${esc(String(r.platform_status || "").toUpperCase())}" data-receipt="${esc(String(r.attachment_url || "").trim())}" data-saved-ref="${esc(r.slip_ref || "")}">
+    return `<tr data-txid="${esc(r.tx_id)}" data-tx-type="${esc(String(r.tx_type || "").toUpperCase())}" data-tx-time="${esc(r.tx_time || "")}" data-pending-amount="${esc(remaining)}" data-paid="${esc(paid)}" data-platform="${esc(String(r.platform_status || "").toUpperCase())}" data-receipt="${esc(String(r.attachment_url || "").trim())}" data-saved-ref="${esc(r.slip_ref || "")}" data-slip-required="${r.payout_slip_required ? "1" : ""}" data-reject-blocked="${r.reject_blocked ? "1" : ""}">
       <td class="pend-receipt-cell">${receiptThumbHtml(r)}</td>
       <td class="pend-main">
         <div class="pend-l1">
@@ -2126,6 +2425,7 @@
            <input class="pend-cstatus" list="cstatus-datalist" data-cstatus-pick aria-label="调钱 C STATUS" placeholder="C STATUS / multiple ok" hidden>`
         : `<select class="pend-bank pend-bank-deposit">${depositBankOptionsHtml(r)}</select>`}</div>
           ${pendingRefHtml(r)}
+          ${isWd ? payoutSlipStripHtml() : ""}
         </div>
         ${isWd
          ? `<div class="pend-pay-note" role="status" aria-live="polite"></div>
@@ -2148,7 +2448,7 @@
         <button type="button" class="btn btn-success btn-xs pend-approve">审批</button>
         ${partial
           ? '<button type="button" class="btn btn-outline btn-xs pend-close-short">按已付结单</button>'
-          : '<button type="button" class="btn btn-outline btn-xs pend-reject">驳回</button>'}
+          : r.reject_blocked ? "" : PEND_REJECT_BTN}
       </td>
     </tr>`;
   }
@@ -2183,6 +2483,10 @@
     tr.querySelector("select.pend-bank-deposit")?.addEventListener("change", () => renderPendingRefNote(tr));
     // 提现换了付款户口：重算「实际转出」与余额够不够。
     tr.querySelector("select.pend-bank-withdraw")?.addEventListener("change", () => updateWithdrawPayGate(tr));
+    // 付款回单：缩略图条里藏着 file input，「＋」按钮点它开选图。
+    const slipInput = tr.querySelector(".pend-slip-input");
+    slipInput?.addEventListener("change", () => onPayoutSlipChange(tr, slipInput));
+    bindPayoutSlipStrip(tr, slipInput);
     // 充值单选「其他渠道…」：这一行的下拉展开成完整列表（只这一行），让人重新选。
     const depositBank = tr.querySelector("select.pend-bank-deposit");
     depositBank?.addEventListener("change", () => {
@@ -2241,6 +2545,8 @@
       }
       // 本户模式才有「实际转出」；切到调钱 / 拆分 / REDEP 时收起（拆分的按钮由拆分面板管）。
       updateWithdrawPayGate(tr);
+      // REDEP 不要回单，切过去就收起「回单」按钮（选好的图留着，切回来还在）。
+      syncPayoutSlipPick(tr);
     };
     mode?.addEventListener("change", syncHelp);
     tr.querySelector(".pend-split-add")?.addEventListener("click", () => {
@@ -2319,6 +2625,15 @@
   // 新单按服务端顺序（tx_time 升序）插到该在的位置，已被处理的单拿掉；员工动过的行
   // （data-dirty）绝不重画，被别人处理掉的只标灰。已经画出来的行一律原样保留。
   // 两栏各自增量；单据缓存按两栏合起来还在画的单释放（只看一栏会把另一栏的图放掉）。
+  // 直连开着、盘方已完成的单不能驳回（服务端 reject_blocked，lib/platformPending.js 的 platformCompletedCloseProblem）。
+  const PEND_REJECT_BTN = '<button type="button" class="btn btn-outline btn-xs pend-reject">驳回</button>';
+  function syncPendingRejectButton(row) {
+    const cell = row.querySelector(".pend-actions");
+    if (!cell || cell.querySelector(".pend-close-short")) return;
+    const btn = cell.querySelector(".pend-reject");
+    if (row.dataset.rejectBlocked === "1") btn?.remove();
+    else if (!btn) cell.insertAdjacentHTML("beforeend", PEND_REJECT_BTN);
+  }
   function syncPendingTx() {
     const live = new Set(pendingTxAll.map((r) => String(r.tx_id)));
     for (const type of PENDING_TYPES) syncPendingColumn(type, live);
@@ -2365,6 +2680,18 @@
           row.dataset.platform = platformStatus;
           const badge = row.querySelector(".pend-platform");
           if (badge) badge.outerHTML = platformBadgeHtml(platformStatus);
+        }
+        // 盘方后台审成完成了（直连开着）：驳回按钮收掉；反过来（直连关掉了）再放回来。拆分付过一部分的行是「按已付结单」，不动。
+        const rejectBlocked = r.reject_blocked ? "1" : "";
+        if ((row.dataset.rejectBlocked || "") !== rejectBlocked) {
+          row.dataset.rejectBlocked = rejectBlocked;
+          syncPendingRejectButton(row);
+        }
+        // 要不要回单跟着服务端走（盘方后台审掉了、直连开关变了）：只切按钮，选好的图不动。
+        const slipRequired = r.payout_slip_required ? "1" : "";
+        if ((row.dataset.slipRequired || "") !== slipRequired) {
+          row.dataset.slipRequired = slipRequired;
+          syncPayoutSlipPick(row);
         }
         // 客户后补 / 换了单据：只换单据那一格（员工填了一半的不碰）。
         const receipt = String(r.attachment_url || "").trim();
@@ -2854,6 +3181,7 @@
     if (typeof bindCompanySwitch === "function") {
       bindCompanySwitch(() => {
         resetIntake();
+        startPendingStream(); // 换公司：推送流按新公司重开（公司在请求头里）
         return reloadAll();
       });
     }
@@ -2867,7 +3195,8 @@
     document.addEventListener("visibilitychange", () => {
       if (!document.hidden) refreshSharedWorkspace();
     });
-    setInterval(refreshPendingBadge, 8000);
+    setInterval(refreshPendingBadge, INTAKE_POLL_MS);
+    startPendingStream();
     // Patrol linked C STATUS reconciliation every minute (2026-11-10: was five).
     setInterval(loadDailyReport, 60 * 1000);
     document.getElementById("reconcile-alert")?.addEventListener("click", (e) => {
@@ -3120,6 +3449,8 @@
         return;
       }
       if (e.target.closest(".pend-close-short")) {
+        // 结单若要回写盘方（平台还是待审），同样必须附回单。
+        if (blockMissingPayoutSlips(tr)) return;
         requestOperationReason({
           title: "按已付结单",
           description: "结单后剩下的钱不再付，也不补任何流水。已付多少以这一行显示的为准。",
@@ -3129,7 +3460,7 @@
           if (!reason) return null;
           return api(`/api/banks/pending-tx/${encodeURIComponent(txId)}/close-short`, {
             method: "POST",
-            body: JSON.stringify({ reason }),
+            body: pendingRequestBody(tr, { reason }),
           }).then(() => {
             tr.remove();
             showToast("已按已付金额结单", { tone: "success" });
@@ -3150,6 +3481,8 @@
         tr.querySelector(".pend-date-input")?.focus();
         return;
       }
+      // 提现要回写盘方：必须先附付款回单（服务端同样拦，这里早点提示）。
+      if (blockMissingPayoutSlips(tr)) return;
       const body = {
         mode: mode === "split" ? "help_split" : mode,
         bank_account_id: mode === "help" || mode === "split" || mode === "redeposit" ? null : (Number(tr.querySelector(".pend-bank")?.value || 0) || null),
@@ -3228,7 +3561,7 @@
       approveBtn.disabled = true;
       api(`/api/banks/pending-tx/${encodeURIComponent(txId)}/approve`, {
         method: "POST",
-        body: JSON.stringify(body),
+        body: pendingRequestBody(tr, body),
       }).then((result) => {
         tr.remove(); // 同上：先拿掉，别被刷新标成「已被他人处理」
         if (result && result.closed === false) {

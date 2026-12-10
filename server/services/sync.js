@@ -197,6 +197,24 @@ function upsertCustomers(db, rows, opts = {}) {
   return rows.filter((r) => r.id).length;
 }
 
+// upsert 之后这一行会是什么样，和库里现在的一样吗（synced_at 没有读者，不算）。
+// 规则必须和下面 ON CONFLICT 的 SET 一一对应：attachment_url / promo_* 是「新值空着就留旧的」。
+const TX_TEXT_COLUMNS = [
+  "type", "customer_id", "username", "name", "mobile", "bank_name", "bank_account_name", "bank_account_number",
+  "bank_bsb", "payid", "method", "status", "created_at", "created_date", "processed_at", "completed_at", "operator", "remark",
+];
+const txText = (v) => (v == null ? "" : String(v));
+function transactionUnchanged(existing, row) {
+  if (!existing) return false;
+  if (Number(existing.amount) !== Number(row.amount)) return false;
+  for (const col of TX_TEXT_COLUMNS) if (txText(existing[col]) !== txText(row[col])) return false;
+  const attachment = txText(row.attachment_url).trim();
+  if (attachment && txText(existing.attachment_url) !== txText(row.attachment_url)) return false;
+  if (txText(row.promo_id) !== "" && txText(existing.promo_id) !== txText(row.promo_id)) return false;
+  if (txText(row.promo_name) !== "" && txText(existing.promo_name) !== txText(row.promo_name)) return false;
+  return true;
+}
+
 function upsertTransactions(db, rows) {
   const valid = rows.filter((r) => r.id);
   if (!valid.length) return 0;
@@ -234,6 +252,10 @@ function upsertTransactions(db, rows) {
   runAtomic(db, () => {
     for (const row of valid) {
       const existing = findExisting.get(row.company_id, row.id);
+      // 快线每轮把当天全部完成单再送一遍，绝大多数一个字段都没变：不写（以前每轮都 upsert + 再查一次，
+      // 2026-12-10 压测 3300 张时这一步加入队一轮占主线程约 0.8 秒、还随单量线性涨）。比的是库里的行，
+      // 所以本地删掉的单下一轮照样补回来。
+      if (transactionUnchanged(existing, row)) continue;
       stmt.run(row);
       const saved = findSaved.get(row.company_id, row.id);
       if (!existing) {
@@ -435,7 +457,11 @@ async function fetchTransactionsInRange(startKey, endKey, cfg, opts = {}) {
 // 窗口从昨天 00:00 到今天 23:59：跨午夜还没审的单也要在。
 const PLATFORM_PENDING_MAX_PAGES = 30;
 
-async function syncPlatformPending(db, companyId) {
+// 「谁不见了」的补查每张单都要单独打一次盘方，接单线每 1 秒一轮时不必每轮都查。
+const PENDING_RECONCILE_EVERY_MS = 6 * 1000;
+const lastPendingReconcileAt = new Map();
+
+async function syncPlatformPending(db, companyId, { reconcile = true } = {}) {
   const { isWritebackEnabled, reconcileVanishedPending } = require("../lib/platformPending");
   if (!isWritebackEnabled(db, companyId)) return null;
   const today = todayKey();
@@ -455,10 +481,53 @@ async function syncPlatformPending(db, companyId) {
   // 列表没拉完整（页数超上限）时不判断「谁不见了」，否则会把没拉到的单误当成已处理去补查。
   const complete = Number(res.totalPage || 1) <= PLATFORM_PENDING_MAX_PAGES;
   let reconciled = null;
-  if (complete) reconciled = await reconcileVanishedPending(db, companyId, mapped.map((t) => t.id));
-  else console.warn("[sync]", companyId, "platform pending TRUNCATED: totalPage", res.totalPage);
+  if (!complete) console.warn("[sync]", companyId, "platform pending TRUNCATED: totalPage", res.totalPage);
+  else if (reconcile) reconciled = await reconcileVanishedPending(db, companyId, mapped.map((t) => t.id));
   if (added) console.log("[sync]", companyId, "platform pending new:", added);
-  return { seen: mapped.length, added, reconciled };
+  return { seen: mapped.length, added, reconciled, seenIds: mapped.map((t) => t.id), complete };
+}
+
+// 接单线（scheduler 每 1 秒一轮，2026-12-08 前是 2 秒）：只拉盘方 PENDING 单进接单区，**不排进 companyChains**——
+// 快线 / 慢线拉全天流水、导用户再慢也堵不住来单。自己和自己串行（上一轮没完就跳过这一轮）。
+// 与快线并发是安全的：入队是同步的 SQLite 写（JS 单线程、不会交错），COMPLETED 那条路只升级不降级。
+// 直连关着时 syncPlatformPending 直接返回 null，一个盘方请求都不发。
+//
+// 「谁不见了」的补查（reconcileVanishedPending）每张单单独打一次盘方，一轮最多 10 张、可能要 1 秒；
+// 2026-12-08 起**不在接单线里 await**，另起一条（每家公司同时最多一条），新单不再被它拖到下一轮。
+// 补查拿的是这一轮的 PENDING 名单：它只查「本地还标着待审、却不在名单里」的单的真实状态，
+// 查到什么记什么，和接单线谁先谁后都不影响对错（COMPLETED 只升级不降级）。
+const pendingIntakeBusy = new Set();
+const pendingReconcileBusy = new Set();
+
+function startPendingReconcile(db, companyId, seenIds) {
+  if (pendingReconcileBusy.has(companyId)) return null;
+  pendingReconcileBusy.add(companyId);
+  const { reconcileVanishedPending } = require("../lib/platformPending");
+  return reconcileVanishedPending(db, companyId, seenIds)
+    .catch((err) => {
+      console.warn("[sync]", companyId, "platform pending reconcile failed:", err?.message || err);
+      return null;
+    })
+    .finally(() => pendingReconcileBusy.delete(companyId));
+}
+
+async function runPendingIntake({ companyId } = {}) {
+  if (!companyId) throw new Error("runPendingIntake requires companyId");
+  if (pendingIntakeBusy.has(companyId)) return null;
+  pendingIntakeBusy.add(companyId);
+  try {
+    const db = getDb();
+    const res = await syncPlatformPending(db, companyId, { reconcile: false });
+    if (!res || !res.complete) return res;
+    const now = Date.now();
+    if (now - (lastPendingReconcileAt.get(companyId) || 0) >= PENDING_RECONCILE_EVERY_MS && !pendingReconcileBusy.has(companyId)) {
+      lastPendingReconcileAt.set(companyId, now);
+      res.reconciling = startPendingReconcile(db, companyId, res.seenIds);
+    }
+    return res;
+  } finally {
+    pendingIntakeBusy.delete(companyId);
+  }
 }
 
 function quickTransactionWindow() {
@@ -990,15 +1059,8 @@ async function runSyncInner(opts = {}) {
     customerIds = txResult.customerIds;
     console.log("[sync] transactions saved:", transactions);
 
-    // 平台待审单直连：放在 COMPLETED 之后，同一轮里刚完成的单先被标成 COMPLETED。
-    // 失败只告警：待审单是加速，拉不到时 COMPLETED 那条路照样会把单送进接单区。
-    if (quick && lane === "fast") {
-      try {
-        await syncPlatformPending(db, companyId);
-      } catch (e) {
-        console.warn("[sync]", companyId, "platform pending:", e.message);
-      }
-    }
+    // 平台待审单直连不在这里拉了（2026-12-02）：拉全天 COMPLETED 随单量越来越慢，慢线还会把
+    // 快线堵住，待审单排在后面就跟着慢。改由 scheduler 的接单线 runPendingIntake 每 1 秒单独拉。
 
     if (quick) {
       // Tail users (newest registrations) every tick on the slow lane; on the fast lane
@@ -1211,6 +1273,7 @@ module.exports = {
   syncUsers,
   syncTransactions,
   syncPlatformPending,
+  runPendingIntake,
   enrichCustomersFromTransactions,
   enrichCustomersFromIds,
   readSyncState,

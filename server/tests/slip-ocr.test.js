@@ -52,6 +52,72 @@ test("金额取 of PGK 那个，不取 CurrPGK 余额；千分位去掉", () => 
   assert.equal(parseSlipText("CurrPGK9.99").amount, "");
 });
 
+// BSP 网银回执（2026-12-08 用户样本，tesseract 原文照抄）
+const IBANK = `Internal Fund Transfer
+NELSON PHILIP 28 Nov 2026 12:12:47 AM
+Reference Number : 2633201000273003
+Transfer From : 9680001392879
+Transfer To : B2
+Account Type : Internal
+Account Number : 9680001356089
+Account Name : B2
+Amount : PGK30.00
+Transfer When : 27 Nov 2026
+Note : B2
+This is a computer generated receipt, no signature is required.`;
+
+test("BSP 网银回执：Reference Number / Amount / Account Number（不取 Transfer From）", () => {
+  assert.deepEqual(parseSlipText(IBANK), { ref: "2633201000273003", amount: "30.00", account: "9680001356089" });
+  // 截图上方切掉了标题和抬头照样认
+  const cropped = IBANK.slice(IBANK.indexOf("Reference Number"));
+  assert.deepEqual(parseSlipText(cropped), { ref: "2633201000273003", amount: "30.00", account: "9680001356089" });
+  // 同样只认刚好 16 位、形近字母照样纠
+  assert.equal(parseSlipText(IBANK.replace("2633201000273003", "26332O1000273OO3")).ref, "2633201000273003");
+  assert.equal(parseSlipText(IBANK.replace("2633201000273003", "263320100027300")).ref, "");
+  // 收款账号那栏认坏了：账号空着，绝不拿付款方 Transfer From 来凑
+  assert.equal(parseSlipText(IBANK.replace("Account Number", "Acc0unt Nurnber")).account, "");
+});
+
+// 客户截了一整屏短信列表：最上面一条只露出 REF 尾巴，最底下才是这一笔（2026-12-02 用户样本）
+const SMS_LIST = `BSP
+2633101067839003
+You have made a 3rd Party Transfer
+of PGK35.00 from XX751
+CurrPGK153.63 to BSP 0001635986
+Desc: Food Ref No:
+2633101071039001
+Yesterday • 11:45 pm
+You have made a 3rd Party Transfer
+of PGK40.00 from XX751
+CurrPGK173.13 to BSP 0001635986
+Desc: Meat Ref No:
+2633101085504002
+Unread
+You have made a 3rd Party Transfer
+of PGK40.00 from XX751
+CurrPGK132.63 to BSP 0001635986
+Desc: Vage Ref No:
+2633201000587001
+• Vodafone PNG
+Sender can't accept replies. Contact them
+directly. Learn more`;
+
+test("一张图里几条短信：取最底下（最新）那一条", () => {
+  assert.deepEqual(parseSlipText(SMS_LIST), { ref: "2633201000587001", amount: "40.00", account: "0001635986" });
+});
+
+test("最后一条哪个锚点被认错，照样切得开、也不拿上一条的字段来凑", () => {
+  // 「You have made」「3rd Party」都认坏了，靠 of PGK 切
+  const garbled = SMS_LIST.replace(/You have made a 3rd Party Transfer\nof PGK40\.00 from XX751\nCurrPGK132/, "Y0u hav€ rnade a 3rd Partv Transfer\nof PGK40.00 from XX751\nCurrPGK132");
+  assert.equal(parseSlipText(garbled).ref, "2633201000587001");
+  // 最后一条金额认不出：金额空着，不借上一条的 40.00 / 35.00
+  const noAmount = SMS_LIST.replace("of PGK40.00 from XX751\nCurrPGK132.63", "0f PCK4O.O0 from XX751\nCurrPGK132.63");
+  assert.deepEqual(parseSlipText(noAmount), { ref: "2633201000587001", amount: "", account: "0001635986" });
+  // 最后一条 REF 被截掉：REF 空着让员工手填，不拿上一条的
+  const cutRef = SMS_LIST.slice(0, SMS_LIST.lastIndexOf("2633201000587001"));
+  assert.equal(parseSlipText(cutRef).ref, "");
+});
+
 test("REF 逐字置信度：取组成 REF 的那几个词里最低的", () => {
   const words = [
     { text: "Ref", confidence: 95 },
@@ -200,6 +266,54 @@ test("接单区列表带上 OCR 结果", async () => {
   assert.equal(r.slip_ref_source, "ocr");
   // 「识别中」要比对的那张图的地址也得带出来（p.*）
   assert.equal(r.ocr_attachment_url, r.attachment_url);
+});
+
+test("并行识别（2026-12-02 每秒来单）：多条车道同时跑，每张单只识别一次、全部回填", async () => {
+  const db = setup();
+  for (let i = 1; i <= 5; i++) pending(db, "D" + i, { slip: `https://cdn.example.com/${i}.jpg` });
+  let inFlight = 0;
+  let peak = 0;
+  const seen = [];
+  const engine = {
+    fetchImage: async (url) => {
+      seen.push(url);
+      inFlight += 1;
+      peak = Math.max(peak, inFlight);
+      await new Promise((r) => setTimeout(r, 5));
+      inFlight -= 1;
+      return Buffer.from("img");
+    },
+    recognize: async () => ({ text: DARK, words: [] }),
+  };
+  assert.equal(await processSlipOcrQueue(db, engine, { limit: 10, concurrency: 3 }), 5);
+  assert.equal(peak, 3, "同时最多 concurrency 张");
+  assert.equal(new Set(seen).size, 5, "没有一张被两条车道重复拿");
+  assert.equal(seen.length, 5);
+  for (let i = 1; i <= 5; i++) assert.equal(row(db, "D" + i).ocr_status, "done");
+});
+
+test("接单区指纹 pending_sig：OCR 识别完 / 来新单都会变，没变化时不变", async () => {
+  const { pendingCounts } = require("../lib/bankApply");
+  const db = setup();
+  assert.equal(pendingCounts(db, "alpha").pending_sig, "0");
+  pending(db, "D1");
+  const a = pendingCounts(db, "alpha").pending_sig;
+  assert.equal(pendingCounts(db, "alpha").pending_sig, a, "什么都没变，指纹不变");
+  await processSlipOcrQueue(db, fakeEngine(), { limit: 10 });
+  const b = pendingCounts(db, "alpha").pending_sig;
+  assert.notEqual(b, a, "OCR 识别完，单数没变指纹也要变");
+  pending(db, "D2");
+  assert.notEqual(pendingCounts(db, "alpha").pending_sig, b);
+});
+
+test("接单区每 2 秒按指纹刷新（以前只比单数，OCR 结果要等 30 秒兜底）", () => {
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const page = fs.readFileSync(path.join(__dirname, "../../public/js/bank-ledger.js"), "utf8");
+  assert.match(page, /const INTAKE_POLL_MS = 2000;/);
+  assert.match(page, /setInterval\(refreshPendingBadge, INTAKE_POLL_MS\)/);
+  assert.match(page, /pending-counts\?lite=1/);
+  assert.match(page, /maybeRefreshIntake\(platformCount, d\.pending_sig\)/);
 });
 
 test("「识别中」开关：队列没启动时 ocr_running 为 false，GET /pending-tx 带着它", () => {

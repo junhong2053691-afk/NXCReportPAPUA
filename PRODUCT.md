@@ -22,8 +22,8 @@ NXC Report 是多公司操盘后台：从各公司平台 API 同步充值、提�
 
 ## Operating Context
 
-- 时区 Australia/Sydney，币种 AUD；4 家公司在用（具体名称属于租户数据，不出现在公开页面）。
-- 工作节奏：fast lane 约 6 秒刷新当日交易，审批与对账在后台手动完成；报警走每家公司各自的 Telegram Bot。
+- PAPUA 版：时区 Pacific/Port_Moresby，币种 PGK（符号 K），银行按巴布亚新几内亚（BSP / Westpac PNG / ANZ PNG / Kina Bank）；公司在「公司 / API」页新建（具体名称属于租户数据，不出现在公开页面）。
+- 工作节奏：单量大（每秒都有单），接单线约 1 秒拉一次盘方待审单并推送到交易页；审批与对账在后台手动完成；报警走每家公司各自的 Telegram Bot。
 - 登录页在未登录状态下展示，**不能出现任何真实数据**。
 
 ## Capabilities and Constraints
