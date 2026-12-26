@@ -265,13 +265,12 @@ function computeBankDailyReport(db, companyId, opts = {}) {
 
   const rows = db
     .prepare(`
-      SELECT l.*, b.bank_branch, b.bank, b.branch, b.account_name, b.account_number, b.bsb
-      FROM bank_ledger l
-      LEFT JOIN bank_accounts b ON l.bank_account_id = b.id
-      WHERE l.company_id = ? AND l.entry_time >= ? AND l.entry_time <= ?
-      ORDER BY l.entry_time ASC, l.id ASC
+      SELECT bank_account_id, status, amount_in, amount_out, help_amount, trf_amount, username, c_status
+      FROM bank_ledger
+      WHERE company_id = ? AND entry_time >= ? AND entry_time <= ?
+      ORDER BY entry_time ASC, id ASC
     `)
-    .all(companyId, start, end);
+    .all(companyId, start, end); // 只读下面用到的列：一天两万条时整行读出来要多花一倍时间
 
   const report = {};
   const companyMap = new Map();

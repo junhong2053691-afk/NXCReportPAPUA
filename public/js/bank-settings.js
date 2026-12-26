@@ -55,8 +55,30 @@
       })
       .catch((e) => toast(e.message || "保存失败", "error"));
   }
+  // 进账自动配对审批（CONTEXT.md「进账登记」）：开关 + 选填的单笔上限，只有 admin 能改（服务端才是闸）。
+  function showAutoClaim(d) {
+    document.getElementById("auto-claim-on").checked = Boolean(d.enabled);
+    document.getElementById("auto-claim-limit").value = Number(d.limit) > 0 ? Number(d.limit).toFixed(2) : ""; // 空 = 不限
+  }
+  function loadAutoClaim() {
+    return api("/api/banks/auto-claim", { bg: true }).then(showAutoClaim);
+  }
+  function saveAutoClaim() {
+    return api("/api/banks/auto-claim", {
+      method: "PUT",
+      body: JSON.stringify({
+        enabled: document.getElementById("auto-claim-on").checked,
+        limit: document.getElementById("auto-claim-limit").value.replace(/,/g, "").trim(),
+      }),
+    })
+      .then((d) => {
+        showAutoClaim(d);
+        toast("已保存");
+      })
+      .catch((e) => toast(e.message || "保存失败", "error"));
+  }
   function reloadAll() {
-    return Promise.all([loadStatus(), loadCStatus(), loadTransferFee()]);
+    return Promise.all([loadStatus(), loadCStatus(), loadTransferFee(), loadAutoClaim()]);
   }
 
   function renderStatus() {
@@ -91,6 +113,7 @@
 
   function bind() {
     document.getElementById("fee-save")?.addEventListener("click", saveTransferFee);
+    document.getElementById("auto-claim-save")?.addEventListener("click", saveAutoClaim);
     document.getElementById("fee-amount")?.addEventListener("keydown", (e) => {
       if (e.key === "Enter") saveTransferFee();
     });

@@ -11,14 +11,19 @@
 // - 页面的 2 秒轮询保留作后备：推送断了 / 被代理挡了，接单区照样会动。
 
 const { onPendingChanged } = require("./pendingEvents");
+const { gapFor } = require("./intakeSnapshot");
 
 const SCAN_MS = 1000;
 const HEARTBEAT_MS = 20 * 1000; // Cloudflare 等代理 100 秒没字节就断
 const MAX_LIFETIME_MS = 5 * 60 * 1000;
 const MAX_CLIENTS = 200;
+// 两次推送之间至少隔这么久（2026-12-26 高峰压测）：每秒 5 单时入库 / 识别 / 审批加起来每秒几十次变化，次次都推，
+// 每个页面就不停地重拉整份列表。第一次变化照样马上推，紧跟着的合并成一次；积压越多列表越大，间隔放宽。
+// 间隔多少在 lib/intakeSnapshot.js 的 gapFor。
 
 function createPendingStreamHub({ signatureOf, scanMs = SCAN_MS, heartbeatMs = HEARTBEAT_MS, maxLifetimeMs = MAX_LIFETIME_MS, maxClients = MAX_CLIENTS } = {}) {
   const byCompany = new Map(); // companyId → Set(client)
+  const pushed = new Map(); // companyId → { at, sig, timer }：上次看指纹的时刻与结果
   let clientCount = 0;
   let scanTimer = null;
   let unsubscribe = null;
@@ -32,6 +37,22 @@ function createPendingStreamHub({ signatureOf, scanMs = SCAN_MS, heartbeatMs = H
   function checkCompany(cid) {
     const set = byCompany.get(cid);
     if (!set || !set.size) return;
+    // 先看间隔再算指纹：积压多时算一次指纹也要几十毫秒，不能每次通知都算。
+    let last = pushed.get(cid);
+    if (!last) pushed.set(cid, (last = { at: 0, sig: null, timer: null }));
+    const fresh = [...set].filter((client) => client.sig === null); // 刚连上的，马上给
+    const wait = last.at + gapFor(last.sig) - Date.now();
+    if (wait > 0) {
+      if (last.sig != null) for (const client of fresh) send(client, last.sig);
+      if (!last.timer) {
+        last.timer = setTimeout(() => {
+          last.timer = null;
+          checkCompany(cid);
+        }, wait);
+        last.timer.unref?.();
+      }
+      return;
+    }
     let sig;
     try {
       sig = signatureOf(cid);
@@ -39,7 +60,10 @@ function createPendingStreamHub({ signatureOf, scanMs = SCAN_MS, heartbeatMs = H
       return; // 指纹算不出来：这一轮不推，页面还有轮询兜底
     }
     if (sig == null) return;
-    for (const client of set) send(client, String(sig));
+    sig = String(sig);
+    last.at = Date.now();
+    last.sig = sig;
+    for (const client of set) send(client, sig);
   }
 
   function start() {
@@ -56,6 +80,8 @@ function createPendingStreamHub({ signatureOf, scanMs = SCAN_MS, heartbeatMs = H
     if (clientCount) return;
     if (scanTimer) clearInterval(scanTimer);
     scanTimer = null;
+    for (const { timer } of pushed.values()) clearTimeout(timer);
+    pushed.clear();
     if (unsubscribe) unsubscribe();
     unsubscribe = null;
   }

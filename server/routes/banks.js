@@ -20,8 +20,6 @@ const {
   enqueuePendingTx,
   listPendingTx,
   listSkippedPendingTx,
-  prepareApproval,
-  approvePendingTx,
   prepareCloseShort,
   closePendingShort,
   prepareReject,
@@ -69,7 +67,25 @@ const {
   resolveLedgerSlipRef,
   restoreSlipRefConflict,
   conflictMessage,
+  isUnclaimStatus,
+  assertRefNotHeld,
 } = require("../lib/slipRef");
+const {
+  registerBankIns,
+  bankInsUsed,
+  listUnclaimed,
+  countUnclaimed,
+  unclaimedSignature,
+  isClaimedDeposit,
+  revertDepositToUnclaim,
+} = require("../lib/bankIns");
+const { autoClaimSettings, saveAutoClaimSettings } = require("../lib/autoClaimSettings");
+const { notifyPendingChanged } = require("../lib/pendingEvents");
+const { runApproval, actorName } = require("../lib/approvalFlow");
+const { memoRead, sendSharedJson } = require("../lib/readCache");
+const { intakeStatus } = require("../lib/intakeHealth");
+const { publishedSignature, listEpoch, markStaffWrite } = require("../lib/intakeSnapshot");
+const { todayKey } = require("../lib/dates");
 const {
   needsPlatformWriteback,
   platformApprovalProblem,
@@ -81,7 +97,6 @@ const {
   PLATFORM_OPEN,
 } = require("../lib/platformPending");
 const { readApprovalRequest, readSingleSlip, payoutSlipsRequired, assertPayoutSlips } = require("../lib/payoutSlips");
-const { placeHold } = require("../lib/approvalHolds");
 
 const WRITEBACK_INFLIGHT_MSG = "这张单正在提交到平台，请等它完成再操作";
 const { requireAdmin } = require("../middleware");
@@ -97,6 +112,21 @@ const {
   optionalReason,
 } = require("../lib/auditLog");
 
+
+// 员工动了手（任何非 GET）：接单区马上另起一期，他自己接着重拉的列表一定是新的。发回应之前标，
+// 而不是进来就标——审批中间要等盘方，那段时间别人的轮询会把标记用掉。
+router.use((req, res, next) => {
+  if (req.method !== "GET" && req.method !== "HEAD") {
+    const json = res.json.bind(res);
+    res.json = (body) => {
+      markStaffWrite(getDb(), companyId(req));
+      return json(body);
+    };
+  }
+  next();
+});
+
+const signatureNow = (cid) => () => pendingTxSignature(getDb(), cid);
 
 function enrichBankRow(db, r, stats) {
   const s = stats || { tx_count: 0, total_in: 0, total_out: 0 };
@@ -226,9 +256,13 @@ function normalizeAlertThreshold(value) {
   return n;
 }
 
-router.get("/", (req, res) => {
+router.get("/", (req, res, next) => {
   const cid = companyId(req);
   const db = getDb();
+  sendSharedJson(req, res, db, `banks:${cid}`, () => ({ rows: bankRowsWithStats(db, cid) }), { paced: true }).catch(next);
+});
+
+function bankRowsWithStats(db, cid) {
   const rows = db
     .prepare("SELECT * FROM bank_accounts WHERE company_id = ? ORDER BY sort_order ASC, id ASC")
     .all(cid);
@@ -248,9 +282,8 @@ router.get("/", (req, res) => {
     SELECT bank_account_id, MAX(created_at) AS at FROM bank_account_events
     WHERE company_id = ? AND event = 'banned' GROUP BY bank_account_id
   `).all(cid)) bannedAt[e.bank_account_id] = e.at || "";
-  const enriched = rows.map((r) => ({ ...enrichBankRow(db, r, statsMap[r.id]), banned_at: bannedAt[r.id] || "" }));
-  res.json({ rows: enriched });
-});
+  return rows.map((r) => ({ ...enrichBankRow(db, r, statsMap[r.id]), banned_at: bannedAt[r.id] || "" }));
+}
 
 router.get("/summary", (req, res) => {
   const cid = companyId(req);
@@ -402,11 +435,44 @@ router.put("/transfer-fee", requireAdmin, (req, res) => {
   res.json({ transfer_fee: feeFor(db, cid) });
 });
 
-router.get("/daily-report", (req, res) => {
+// 进账自动配对审批的开关与单笔上限（docs/adr/0002）：默认关，只有 admin 能改，写审计 company.auto_claim。
+router.get("/auto-claim", (req, res) => {
+  res.json(autoClaimSettings(getDb(), companyId(req)));
+});
+router.put("/auto-claim", requireAdmin, (req, res) => {
+  try {
+    res.json(saveAutoClaimSettings(getDb(), companyId(req), req.body || {}, actorFromRequest(req)));
+  } catch (e) {
+    res.status(e.status || 500).json({ error: e.message });
+  }
+});
+
+// 进账登记（lib/bankIns.js，CONTEXT.md「进账登记」）：员工对着银行把每笔进账记成 unclaim，来单时按 REF 配对。
+router.post("/bank-ins", (req, res) => {
+  try {
+    const cid = companyId(req);
+    const result = registerBankIns(getDb(), cid, req.body || {}, actorFromRequest(req));
+    res.json({ ...result, unclaimed_count: countUnclaimed(getDb(), cid) });
+  } catch (e) {
+    res.status(e.status || 500).json({ error: e.message, code: e.code });
+  }
+});
+// 右栏的登记池每个页面都开着：名单变了大家一起来拉，共用一份（lib/readCache.js）。
+router.get("/bank-ins/unclaimed", (req, res, next) => {
+  const cid = companyId(req);
+  const db = getDb();
+  const day = todayKey(); // 「已等天数」跟着日期走，进 key
+  sendSharedJson(req, res, db, `unclaimed:${cid}:${day}`, () => ({ ...listUnclaimed(db, cid, day), sig: unclaimedSignature(db, cid) })).catch(next);
+});
+
+router.get("/daily-report", async (req, res) => {
   const cid = companyId(req);
   const db = getDb();
   try {
-    res.json(computeBankDailyReport(db, cid, { date: req.query.date }));
+    // 日期先收成合法值再进缓存 key（请求里乱写的 date 都等于今天）。
+    const raw = String(req.query.date || "").trim();
+    const date = /^\d{4}-\d{2}-\d{2}$/.test(raw) ? raw : todayKey();
+    await sendSharedJson(req, res, db, `daily:${cid}:${date}`, () => computeBankDailyReport(db, cid, { date }), { paced: true });
   } catch (e) {
     console.error("[banks] daily-report:", e);
     res.status(500).json({ error: e.message });
@@ -418,22 +484,25 @@ router.get("/daily-report", (req, res) => {
 router.get("/pending-counts", (req, res) => {
   const db = getDb();
   const cid = companyId(req);
-  const counts = pendingCounts(db, cid);
+  const counts = memoRead(db, `counts:${cid}:${todayKey()}`, () => pendingCounts(db, cid, { signature: () => null }));
+  const pendingSig = publishedSignature(db, cid, signatureNow(cid));
   // ?lite=1：交易页接单区每 2 秒的快轮询只要计数和指纹，不算余额报警（app.js 每 8 秒那一轮照算）。
-  if (req.query.lite === "1") return res.json(counts);
+  // intake：接单线断没断（lib/intakeHealth.js），页面据此出红条（public/js/connection-alert.js）。它不在库里，不能进缓存。
+  const intake = isWritebackEnabled(db, cid) ? intakeStatus(cid) : null;
+  if (req.query.lite === "1") return res.json({ ...counts, pending_sig: pendingSig, intake });
   let overLimit = [];
   try {
-    overLimit = overLimitAccounts(db, cid);
+    overLimit = memoRead(db, `over:${cid}:${todayKey()}`, () => overLimitAccounts(db, cid));
   } catch (e) {
     // 余额报警算不出来不能连累待审批角标和来单报警。
     console.warn("[banks] over-limit:", e.message);
   }
-  res.json({ ...counts, over_limit: overLimit });
+  res.json({ ...counts, pending_sig: pendingSig, intake, over_limit: overLimit });
 });
 
 // 接单区推送流（lib/pendingStream.js）：交易页开一条长连接，本公司接单区指纹一变就推一行，
 // 页面收到再照旧拉 /pending-counts?lite=1。只推指纹、不推数据。
-const pendingStreamHub = createPendingStreamHub({ signatureOf: (cid) => pendingTxSignature(getDb(), cid) });
+const pendingStreamHub = createPendingStreamHub({ signatureOf: (cid) => publishedSignature(getDb(), cid, signatureNow(cid), { force: true }) });
 router.get("/pending-stream", (req, res) => {
   pendingStreamHub.attach(req, res, companyId(req));
 });
@@ -445,22 +514,29 @@ router.get("/pending-tx/all-companies", (req, res) => {
   res.json(crossCompanyPending(getDb(), req.session?.user, companyId(req)));
 });
 
-router.get("/pending-tx", (req, res) => {
+router.get("/pending-tx", (req, res, next) => {
   const cid = companyId(req);
   const db = getDb();
+  const ocr = isSlipOcrRunning(); // 不在库里，进 key
+  // 列表里有两样东西不在接单区指纹里：直连开关、手续费（公司设置）。改了也要马上换新。
+  const epoch = [listEpoch(db, cid, signatureNow(cid)), isWritebackEnabled(db, cid), feeFor(db, cid)].join("|");
+  sendSharedJson(req, res, db, `pending:${cid}:${ocr}`, () => pendingTxPayload(db, cid, ocr), { token: epoch }).catch(next);
+});
+
+function pendingTxPayload(db, cid, ocrRunning) {
   // payout_slip_required：这张提现审批时要回写盘方，必须附付款回单（lib/payoutSlips.js；REDEP 例外由页面按模式处理）。
   const writeback = isWritebackEnabled(db, cid);
-  const rows = listPendingTx(db, cid).map((r) => ({
-    ...r,
-    payout_slip_required:
-      writeback && PLATFORM_OPEN.has(String(r.platform_status || "").toUpperCase()) && payoutSlipsRequired(r, "", true),
+  const rows = listPendingTx(db, cid);
+  for (const r of rows) {
+    r.payout_slip_required =
+      writeback && PLATFORM_OPEN.has(String(r.platform_status || "").toUpperCase()) && payoutSlipsRequired(r, "", true);
     // 直连开着、盘方已完成的单不能驳回（platformCompletedCloseProblem）：页面据此不画驳回按钮。
-    reject_blocked: writeback && String(r.platform_status || "").toUpperCase() === "COMPLETED",
-  }));
+    r.reject_blocked = writeback && String(r.platform_status || "").toUpperCase() === "COMPLETED";
+  }
   // ocr_running：接单区据此决定挂不挂「单据识别中…」（services/slipOcr.js）。
   // transfer_fee：提现行显示「实际转出 = 金额 + 手续费」、余额够不够（CONTEXT.md「半自动提现」）。
-  res.json({ rows, count: rows.length, ocr_running: isSlipOcrRunning(), transfer_fee: feeFor(db, cid) });
-});
+  return { rows, count: rows.length, ocr_running: ocrRunning, transfer_fee: feeFor(db, cid), bank_ins_used: bankInsUsed(db, cid), unclaimed_sig: unclaimedSignature(db, cid) };
+}
 
 // 客户付款单据（lib/pendingReceipt.js）：服务端代取盘方 CDN 上的图。按本公司 + 单号查，
 // 别家的单号查不到（404），所以 operator 只能看自己被授权公司的单据。
@@ -519,49 +595,14 @@ router.get("/pending-tx/skipped", (req, res) => {
   res.json({ rows, count: rows.length });
 });
 
-function actorName(actor) {
-  return String((actor && (actor.username || actor.name)) || "").trim();
-}
-
-// 平台待审单直连（lib/platformPending.js）：顺序固定为「本地预检 → 盘方标完成 → 本地写账」。
-// 盘方确认之前本地一分钱不入账；盘方确认之后本地写账失败（极少见：两次之间户口被封了），
-// 平台状态已记成 COMPLETED，员工改好再点审批就只写本地、不再回写。
+// 平台待审单直连：顺序「本地预检 → 占位 → 盘方标完成 → 本地写账」全在 lib/approvalFlow.js，与自动配对审批共用。
 router.post("/pending-tx/:txId/approve", async (req, res) => {
-  let releaseHold = null;
   try {
-    const db = getDb();
-    const cid = companyId(req);
     // 提现要带付款回单时是 multipart（payload + slip[]），否则照旧 JSON（lib/payoutSlips.js）。
     const { body, slips } = await readApprovalRequest(req);
-    delete body.payout_slip_count; // 只由这里写，客户端带的不算
-    const actor = actorFromRequest(req);
-    const plan = prepareApproval(db, cid, req.params.txId, body);
-    // 预检一过马上占位（中间不能有 await）：回写盘方那段时间，别的审批不能再用这个 REF、这笔钱（lib/approvalHolds.js）。
-    releaseHold = placeHold(cid, plan.pending.tx_id, plan.hold);
-    const problem = platformApprovalProblem(db, cid, plan.pending);
-    if (problem) return res.status(409).json({ error: problem });
-    // 拆分调钱第一批就回写：我方开始付钱了，盘方单要锁住，免得中途被客户取消 / 被驳回退款
-    // （那样钱付出去了、会员钱包里的钱也回来了）。之后的批次平台已是 COMPLETED，不再回写。
-    const writeback = needsPlatformWriteback(db, cid, plan.pending);
-    // 提现回写盘方时必须附回单（REDEP 除外）：回单只能随这一次 update 发，审完补不了。
-    assertPayoutSlips(payoutSlipsRequired(plan.pending, plan.mode, writeback), slips);
-    const sendSlips = writeback && plan.mode !== "redeposit" ? slips : [];
-    const platform = writeback
-      ? await completeOnPlatform(db, cid, plan.pending, actorName(actor), { slips: sendSlips })
-      : null;
-    if (platform && sendSlips.length) body.payout_slip_count = sendSlips.length;
-    let result;
-    try {
-      result = approvePendingTx(db, cid, req.params.txId, body, actor);
-    } catch (e) {
-      if (platform) e.message = `平台已标记完成，但本地入账失败：${e.message}。改好后重新审批即可（不会再回写平台）`;
-      throw e;
-    }
-    res.json(platform ? { ...result, platform_status: platform.status, platform_via: platform.via } : result);
+    res.json(await runApproval(getDb(), companyId(req), req.params.txId, body, actorFromRequest(req), { slips }));
   } catch (e) {
     res.status(e.status || 500).json({ error: e.message, ...(e.code ? { code: e.code } : {}) });
-  } finally {
-    releaseHold?.();
   }
 });
 
@@ -683,7 +724,7 @@ router.post("/ledger/transfer", (req, res) => {
     const result = submitTransfer(getDb(), companyId(req), req.body || {}, actorFromRequest(req));
     res.json(result);
   } catch (e) {
-    res.status(e.status || 500).json({ error: e.message });
+    res.status(e.status || 500).json({ error: e.message, code: e.code });
   }
 });
 
@@ -994,13 +1035,16 @@ function archiveDeletedLedger(db, row, user) {
   // 单据 REF 只有一部分 deposit 有；没有就不写这一列（默认空串）。fee_of_id 同理（只有手续费行有）。
   const slipRef = String(row.slip_ref || "");
   const feeOfId = Number(row.fee_of_id || 0);
+  const claimTime = String(row.claim_entry_time || "");
+  const kind = String(row.bank_in_kind || "");
+  const payerRef = String(row.payer_ref || "");
   const result = db.prepare(`
     INSERT INTO bank_ledger_deleted
       (original_id, bank_account_id, company_id, entry_time, tx_id, status,
        amount_in, amount_out, help_amount, trf_amount, bank_acc, username, name,
        c_status, other_info, remark, auto_generated, transfer_group_id,
-       created_at, updated_at, deleted_by${slipRef ? ", slip_ref" : ""}${feeOfId ? ", fee_of_id" : ""})
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${slipRef ? ", ?" : ""}${feeOfId ? ", ?" : ""})
+       created_at, updated_at, deleted_by${slipRef ? ", slip_ref" : ""}${feeOfId ? ", fee_of_id" : ""}${claimTime ? ", claim_entry_time" : ""}${kind ? ", bank_in_kind" : ""}${payerRef ? ", payer_ref" : ""})
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${slipRef ? ", ?" : ""}${feeOfId ? ", ?" : ""}${claimTime ? ", ?" : ""}${kind ? ", ?" : ""}${payerRef ? ", ?" : ""})
   `).run(
     row.id,
     row.bank_account_id,
@@ -1024,7 +1068,10 @@ function archiveDeletedLedger(db, row, user) {
     row.updated_at || "",
     user || "",
     ...(slipRef ? [slipRef] : []),
-    ...(feeOfId ? [feeOfId] : [])
+    ...(feeOfId ? [feeOfId] : []),
+    ...(claimTime ? [claimTime] : []),
+    ...(kind ? [kind] : []),
+    ...(payerRef ? [payerRef] : [])
   );
   return result.lastInsertRowid;
 }
@@ -1164,8 +1211,25 @@ router.post("/ledger", (req, res) => {
     });
     return saved;
   });
+  notifyIfBankIn(cid, row);
   res.json({ row });
 });
+
+// 登记的进账（unclaim + REF）变了：接单区的「已到账」要重画，自动配对也要重看。
+function notifyIfBankIn(cid, ...rows) {
+  if (rows.some((row) => row && row.slip_ref && isUnclaimStatus(row.status))) notifyPendingChanged(cid, "bank_in");
+}
+
+// 这条登记正被一张单认领（盘方回写进行中）：改 / 删都要等它完成。返回错误响应或 null。
+function claimInFlight(cid, row) {
+  if (!row?.slip_ref || !isUnclaimStatus(row.status)) return null;
+  try {
+    assertRefNotHeld(cid, row.slip_ref);
+    return null;
+  } catch (e) {
+    return { status: e.status, error: e.message, code: e.code };
+  }
+}
 
 router.put("/ledger/:id", (req, res) => {
   const cid = companyId(req);
@@ -1177,6 +1241,8 @@ router.put("/ledger/:id", (req, res) => {
     return res.status(400).json({ error: "余额校正不能修改；要改请删除后重新校正" });
   }
   if (isBankFeeRow(existing)) return res.status(400).json({ error: BANK_FEE_FOLLOWS_TRANSFER });
+  const busy = claimInFlight(cid, existing);
+  if (busy) return res.status(busy.status).json({ error: busy.error, code: busy.code });
   // 只在 C STATUS 被改动时校验：库里已有的自指旧行照样能改 OTHER / REMARK。
   if (req.body.c_status !== undefined
     && String(req.body.c_status || "").trim() !== String(existing.c_status || "").trim()) {
@@ -1203,6 +1269,10 @@ router.put("/ledger/:id", (req, res) => {
   }
   if (nextStatus === ADJUSTMENT_STATUS) return res.status(400).json({ error: ADJUSTMENT_ONLY_VIA_ADJUST });
   if (nextStatus === BANK_FEE_STATUS) return res.status(400).json({ error: BANK_FEE_SYSTEM_ONLY });
+  // 平台单的 deposit 改成 unclaim 会留下「单已审批、钱却没人认领」：要退回未认领就删掉它（认领来的会自动变回）。
+  if (isUnclaimStatus(nextStatus) && !isUnclaimStatus(existing.status) && String(existing.tx_id || "").trim()) {
+    return res.status(400).json({ error: "这条流水是平台单入账的，不能直接改成 UNCLAIM；请删除它，单会回到接单区" });
+  }
   // 带手续费的转账不能改成不绑户口（REDEP 或解绑）：手续费总要记在某个户口上。要改就删了重录。
   const feeRows = feeRowsFor(db, cid, [existing.id]);
   if (feeRows.length && (nextStatus === "redeposit"
@@ -1312,6 +1382,7 @@ router.put("/ledger/:id", (req, res) => {
     }
     return saved;
   });
+  notifyIfBankIn(cid, existing, row);
   res.json({ row });
 });
 
@@ -1400,6 +1471,12 @@ router.post("/ledger/deleted/:deletedId/restore", (req, res) => {
       const newId = exists ? result.lastInsertRowid : deleted.original_id;
       if (deleted.slip_ref) {
         db.prepare("UPDATE bank_ledger SET slip_ref = ? WHERE id = ?").run(deleted.slip_ref, newId);
+      }
+      if (deleted.claim_entry_time) {
+        db.prepare("UPDATE bank_ledger SET claim_entry_time = ? WHERE id = ?").run(deleted.claim_entry_time, newId);
+      }
+      if (deleted.bank_in_kind || deleted.payer_ref) {
+        db.prepare("UPDATE bank_ledger SET bank_in_kind = ?, payer_ref = ? WHERE id = ?").run(deleted.bank_in_kind || "", deleted.payer_ref || "", newId);
       }
       if (Number(deleted.fee_of_id || 0)) {
         const parentId = restoredIds.get(Number(deleted.fee_of_id)) || Number(deleted.fee_of_id);
@@ -1496,8 +1573,14 @@ router.post("/ledger/deleted/:deletedId/restore", (req, res) => {
   });
 
   const row = db.prepare("SELECT * FROM bank_ledger WHERE id = ?").get(restoredId);
+  notifyIfBankIn(cid, row);
   res.json({ ok: true, row, restored_platform_order: restoredPlatformOrder });
 });
+
+// 员工删过它的入账 = 有人看过、不认：这张单不再自动审批（services/autoClaim.js），要审由人点。
+function blockAutoClaim(db, cid, txId) {
+  db.prepare("UPDATE bank_tx_pending SET auto_claim_blocked = 1 WHERE company_id = ? AND tx_id = ?").run(cid, String(txId || ""));
+}
 
 router.delete("/ledger/:id", (req, res) => {
   const cid = companyId(req);
@@ -1512,6 +1595,31 @@ router.delete("/ledger/:id", (req, res) => {
     && db.prepare("SELECT 1 FROM bank_ledger WHERE id = ? AND company_id = ?").get(Number(existing.fee_of_id), cid)) {
     return res.status(400).json({ error: BANK_FEE_FOLLOWS_TRANSFER });
   }
+  const busy = claimInFlight(cid, existing);
+  if (busy) return res.status(busy.status).json({ error: busy.error, code: busy.code });
+  // 认领登记过的进账转来的 deposit：钱还在户口里，删它 = 撤回认领，变回 unclaim、单回接单区（lib/bankIns.js）。
+  if (isClaimedDeposit(existing)) {
+    const undone = runAtomic(db, () => {
+      const row = revertDepositToUnclaim(db, existing);
+      const reopened = reopenPendingForLedger(db, existing);
+      if (reopened) blockAutoClaim(db, cid, existing.tx_id);
+      appendAuditEvent(db, {
+        companyId: cid,
+        action: "ledger.claim_reverted",
+        source: "user",
+        actor: actorFromRequest(req),
+        summary: `撤回认领 #${existing.id}，变回 UNCLAIM${existing.tx_id ? `（平台单 ${existing.tx_id}）` : ""}`,
+        reason,
+        before: pickFields(existing, LEDGER_FIELDS),
+        after: pickFields(row, LEDGER_FIELDS),
+        metadata: { reopened_pending: reopened },
+        refs: ledgerRefs(existing),
+      });
+      return { row, reopened };
+    });
+    notifyPendingChanged(cid, "bank_in");
+    return res.json({ ok: true, reverted_to_unclaim: true, row: undone.row, deletedIds: [], reopened: undone.reopened });
+  }
   // 审批组整组删、两户互转两条一起删，规则在 bankApply.ledgerRowsToDelete（有测试）。
   const rowsToDelete = ledgerRowsToDelete(db, cid, existing);
   const adjDeleteBlock = adjustmentRowsGuard(db, req, cid, rowsToDelete);
@@ -1525,6 +1633,7 @@ router.delete("/ledger/:id", (req, res) => {
     const deleteStmt = db.prepare("DELETE FROM bank_ledger WHERE id = ? AND company_id = ?");
     rowsToDelete.forEach((row) => deleteStmt.run(row.id, cid));
     const reopened = reopenPendingForLedger(db, primary);
+    if (reopened) blockAutoClaim(db, cid, primary.tx_id);
     for (const row of rowsToDelete) refreshBankBalance(db, row.bank_account_id);
     appendAuditEvent(db, {
       companyId: cid,
@@ -1544,6 +1653,7 @@ router.delete("/ledger/:id", (req, res) => {
     });
     return { archivedIds, reopened };
   });
+  notifyIfBankIn(cid, ...rowsToDelete);
   res.json({ ok: true, deletedId: result.archivedIds[0], deletedIds: result.archivedIds, reopened: result.reopened });
 });
 

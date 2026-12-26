@@ -11,7 +11,7 @@ const { SQL_OPERATING, isBanned } = require("./bankLifecycle");
 const { formatWallClock, todayKey, localMidnightUtc, shiftDateKey } = require("./dates");
 const { cleanLedgerName } = require("./displayName");
 const { notifyPendingChanged } = require("./pendingEvents");
-const { heldCentsForBank, refHeldBy } = require("./approvalHolds");
+const { heldCentsForBank, refHeldBy, isOrphanHold } = require("./approvalHolds");
 const { isDemoTenant } = require("./readConfig");
 const {
   LEDGER_FIELDS,
@@ -24,7 +24,17 @@ const {
   runAtomic,
   systemActor,
 } = require("./auditLog");
-const { requiredSlipRefForApproval, optionalSlipRef, withPendingSlipRefFlags } = require("./slipRef");
+const {
+  normalizeSlipRef,
+  requiredSlipRefForApproval,
+  optionalSlipRef,
+  withPendingSlipRefFlags,
+  claimForPending,
+  assertClaimMatches,
+  resolveWalletClaim,
+  assertRefUnused,
+} = require("./slipRef");
+const { convertUnclaimToDeposit, unclaimedSignature } = require("./bankIns");
 
 // PAPUA 2026-11-18 起不再区分渠道类型（原 payment_gateway / ghost / nominee）：新建一律 nominee，
 // 接口不再接受 account_kind，启动迁移把老数据也归成 nominee。
@@ -308,13 +318,14 @@ function insertLedger(db, row) {
   const slipRef = String(row.slip_ref || "");
   // fee_of_id 只有手续费行有；同理只在有值时才写，老测试夹具没有这一列也能跑。
   const feeOfId = Number(row.fee_of_id || 0);
+  const kind = String(row.bank_in_kind || ""); // 只有钱包进账登记有（lib/bankIns.js）
   const result = db
     .prepare(
       `INSERT INTO bank_ledger
         (bank_account_id, company_id, entry_time, tx_id, status, amount_in, amount_out,
          help_amount, trf_amount, bank_acc, username, name, c_status, other_info, remark,
-         auto_generated, transfer_group_id${slipRef ? ", slip_ref" : ""}${feeOfId ? ", fee_of_id" : ""})
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${slipRef ? ", ?" : ""}${feeOfId ? ", ?" : ""})`
+         auto_generated, transfer_group_id${slipRef ? ", slip_ref" : ""}${feeOfId ? ", fee_of_id" : ""}${kind ? ", bank_in_kind" : ""})
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${slipRef ? ", ?" : ""}${feeOfId ? ", ?" : ""}${kind ? ", ?" : ""})`
     )
     .run(
       Number(row.bank_account_id || 0),
@@ -335,7 +346,8 @@ function insertLedger(db, row) {
       row.auto_generated ? 1 : 0,
       String(row.transfer_group_id || ""),
       ...(slipRef ? [slipRef] : []),
-      ...(feeOfId ? [feeOfId] : [])
+      ...(feeOfId ? [feeOfId] : []),
+      ...(kind ? [kind] : [])
     );
   const id = result.lastInsertRowid;
   if (row.bank_account_id) refreshBankBalance(db, Number(row.bank_account_id));
@@ -456,8 +468,11 @@ function paidAmountForTx(db, companyId, txId) {
 }
 
 function withPaidAmounts(row) {
+  // 直接写在刚查出来的这一行上，不复制：node:sqlite 的行对象展开很慢，积压一千多张时光复制就占主线程 17%（2026-12-26）。
   const paid = cents(row.paid_amount);
-  return { ...row, paid_amount: paid / 100, remaining_amount: Math.max(0, cents(row.amount) - paid) / 100 };
+  row.paid_amount = paid / 100;
+  row.remaining_amount = Math.max(0, cents(row.amount) - paid) / 100;
+  return row;
 }
 
 // 关单时平台单记录上的户口 / C STATUS：账上第一个自付户口、所有协助方的名字（去重）。
@@ -885,6 +900,9 @@ function prepareApproval(db, companyId, txId, body) {
   }
   // 回写盘方期间要占住的户口金额（lib/approvalHolds.js，routes/banks.js 预检一过就占）：提现「本户」和拆分自付行。
   const holdBanks = [];
+  // 进账登记配对（CONTEXT.md「进账登记」）：充值单的 REF 对上一条登记过的 unclaim，就把那一行转成 deposit。
+  // 户口锁死为登记的那个、金额必须相同；不查「运营中」——钱早就在那个户口里了，换户、封禁都不改变这件事。
+  let claim = null;
   if (mode === "help_split") {
     const feeCents = cents(feeFor(db, companyId));
     for (const { bank, cents: c, count } of splitSelfRowsByBank(splitSelfRows).values()) {
@@ -893,7 +911,18 @@ function prepareApproval(db, companyId, txId, body) {
   } else if (mode !== "help" && mode !== "redeposit") {
     const bankId = Number(body.bank_account_id);
     if (!bankId) throw Object.assign(new Error("请选择银行账户"), { status: 400 });
-    const bank = db
+    if (String(pending.tx_type || "").toUpperCase() === "DEPOSIT") {
+      const ref = normalizeSlipRef(body.slip_ref === undefined ? pending.slip_ref : body.slip_ref);
+      const hit = claimForPending(db, companyId, pending, ref);
+      if (hit) {
+        assertClaimMatches(hit, pending, ref, bankId);
+        claim = hit.ledger;
+      } else {
+        // 钱包单：没有共同的 REF，认领哪一笔由员工在接单区选（claim_ledger_id）。
+        claim = resolveWalletClaim(db, companyId, pending, ref, bankId, body.claim_ledger_id);
+      }
+    }
+    const bank = claim || db
       .prepare(`SELECT * FROM bank_accounts WHERE id = ? AND company_id = ? AND ${SQL_OPERATING}`)
       .get(bankId, companyId);
     if (!bank) throw Object.assign(new Error("银行账户无效、已封禁或已归档"), { status: 400 });
@@ -914,10 +943,27 @@ function prepareApproval(db, companyId, txId, body) {
   // 同一个 REF 正在另一张单的审批里回写盘方（还没写进流水，上面查不到）：撞上就在回写之前拦下，
   // 否则两张单都会在盘方上分（lib/approvalHolds.js）。
   const holdRef = isWithdraw ? "" : slipRef;
+  // 钱包单认领的登记有自己的银行 REF：两张单抢同一笔登记也要在回写之前拦下。
+  const claimRef = claim && claim.slip_ref !== holdRef ? claim.slip_ref : "";
+  const claimHolder = refHeldBy(companyId, claimRef, pending.tx_id);
+  if (claimHolder) {
+    throw Object.assign(
+      new Error(
+        isOrphanHold(companyId, claimHolder)
+          ? `这笔进账（REF ${claimRef}）已用在平台单 ${claimHolder} 上，那张单提交到平台后还没入账，请先处理它`
+          : `这笔进账（REF ${claimRef}）正在平台单 ${claimHolder} 的审批里提交，不能同时给两张单`
+      ),
+      { status: 409, code: "SLIP_REF_DUPLICATE", conflict_tx_id: claimHolder }
+    );
+  }
   const refHolder = refHeldBy(companyId, holdRef, pending.tx_id);
   if (refHolder) {
     throw Object.assign(
-      new Error(`REF ${holdRef} 正在平台单 ${refHolder} 的审批里提交，同一张单据不能入账两次`),
+      new Error(
+        isOrphanHold(companyId, refHolder)
+          ? `REF ${holdRef} 已用在平台单 ${refHolder} 上，那张单提交到平台后还没入账，请先处理它。同一张单据不能入账两次`
+          : `REF ${holdRef} 正在平台单 ${refHolder} 的审批里提交，同一张单据不能入账两次`
+      ),
       { status: 409, code: "SLIP_REF_DUPLICATE", conflict_tx_id: refHolder }
     );
   }
@@ -925,13 +971,14 @@ function prepareApproval(db, companyId, txId, body) {
   // 这次审批会不会把单关掉：拆分调钱只有付满那一批才关，别的模式一次关。
   const closes = mode === "help_split" ? paidCents + splitBatchCents >= cents(pending.amount) : true;
   return {
-    pending, mode, remark, paidCents, entryTime, splitRows, splitSelfRows, splitBatchCents, closes, slipRef,
-    hold: { ref: holdRef, banks: holdBanks },
+    pending, mode, remark, paidCents, entryTime, splitRows, splitSelfRows, splitBatchCents, closes, slipRef, claim,
+    hold: { ref: holdRef, claimRef, banks: holdBanks },
   };
 }
 
-function approvePendingTx(db, companyId, txId, body, actor) {
-  const { pending, mode, remark, paidCents, entryTime, splitRows, splitSelfRows, splitBatchCents, slipRef } =
+// opts.auto：进账自动配对审批（services/autoClaim.js）——审计记成系统做的，别的一模一样。
+function approvePendingTx(db, companyId, txId, body, actor, opts = {}) {
+  const { pending, mode, remark, paidCents, entryTime, splitRows, splitSelfRows, splitBatchCents, slipRef, claim } =
     prepareApproval(db, companyId, txId, body);
   const approvedBy = actorUsername(actor);
 
@@ -940,9 +987,11 @@ function approvePendingTx(db, companyId, txId, body, actor) {
     appendAuditEvent(db, {
       companyId,
       action: "pending.approved",
-      source: "user",
+      source: opts.auto ? "system" : "user",
       actor: auditActorValue(actor),
-      summary: `审批平台单 ${pending.tx_id}（${modeName}）`,
+      summary: opts.auto
+        ? `自动审批平台单 ${pending.tx_id}（单据与进账登记一致）`
+        : `审批平台单 ${pending.tx_id}（${modeName}${claim ? "，认领登记的进账" : ""}）`,
       reason: String(body.reason || "").trim(),
       before: pickFields(pending, PENDING_FIELDS),
       after: pickFields(saved, PENDING_FIELDS),
@@ -952,6 +1001,10 @@ function approvePendingTx(db, companyId, txId, body, actor) {
         generated_ledger_ids: ledgers.map((row) => row.id),
         // 随审批发给盘方的付款回单张数（routes/banks.js 写，lib/payoutSlips.js）。图本身不存。
         ...(Number(body.payout_slip_count) > 0 ? { payout_slips: Number(body.payout_slip_count) } : {}),
+        // 认领登记的进账：没有新流水，是这一条就地转成 deposit；unclaim_before 留住转换前的样子。
+        ...(claim
+          ? { claimed_ledger_id: claim.id, unclaim_before: pickFields(claim, LEDGER_FIELDS), automatic: Boolean(opts.auto) }
+          : {}),
       },
       refs: pendingRefs(saved, ledgers),
     });
@@ -1115,6 +1168,22 @@ function approvePendingTx(db, companyId, txId, body, actor) {
 
     const bankId = Number(body.bank_account_id);
     if (!bankId) throw Object.assign(new Error("请选择银行账户"), { status: 400 });
+    const closeAsBank = (ledgers) => {
+      markBalanceLog(db, bankId, pending.tx_id, pending.amount);
+      db.prepare(
+        `UPDATE bank_tx_pending SET state='approved', bank_account_id=?, approve_mode='bank',
+          approved_entry_time=?, approved_at=datetime('now'), approved_by=?,
+          decided_at=datetime('now'), decided_by=? WHERE id=?`
+      ).run(bankId, entryTime, approvedBy, approvedBy, pending.id);
+      rememberSlipRef();
+      finishAudit(ledgers, "bank");
+      return { ledger: ledgers[0], pending };
+    };
+    // 认领登记过的进账：同一行转成 deposit，不新增流水（上面的预检刚同步查过，插不进别的请求）。
+    if (claim) {
+      const claimed = convertUnclaimToDeposit(db, claim, { pending, entryTime, remark, slipRef });
+      return { ...closeAsBank([claimed]), claimed_ledger_id: claimed.id };
+    }
     const bank = db
       .prepare(`SELECT * FROM bank_accounts WHERE id = ? AND company_id = ? AND ${SQL_OPERATING}`)
       .get(bankId, companyId);
@@ -1142,15 +1211,7 @@ function approvePendingTx(db, companyId, txId, body, actor) {
     // 本户行刻意不加组号：带组号的 auto 行会被 splitPendingForRow 当成拆分批次。
     // 手续费靠 fee_of_id 跟它走（ledgerRowsToDelete 一起删）。
     const feeRow = isDep ? null : insertTransferFee(db, companyId, ledger);
-    markBalanceLog(db, bankId, pending.tx_id, pending.amount);
-    db.prepare(
-      `UPDATE bank_tx_pending SET state='approved', bank_account_id=?, approve_mode='bank',
-        approved_entry_time=?, approved_at=datetime('now'), approved_by=?,
-        decided_at=datetime('now'), decided_by=? WHERE id=?`
-    ).run(bankId, entryTime, approvedBy, approvedBy, pending.id);
-    rememberSlipRef();
-    finishAudit(feeRow ? [ledger, feeRow] : [ledger], "bank");
-    return { ledger, pending };
+    return closeAsBank(feeRow ? [ledger, feeRow] : [ledger]);
   });
 }
 
@@ -1558,8 +1619,10 @@ function submitTransfer(db, fromCompanyId, body, actor) {
   const isTestStatus = status === "test in" || status === "test out";
 
   if (!amount) throw Object.assign(new Error("金额无效"), { status: 400 });
-  // REF 选填、不查重（CONTEXT.md「单据 REF」）。校验放在存 C STATUS 选项之前。
+  // REF 选填、不查重（CONTEXT.md「单据 REF」）；只有 deposit / unclaim 要查——它们和进账登记是同一个库
+  // （CONTEXT.md「进账登记」），同一笔钱不能记两次。校验放在存 C STATUS 选项之前。
   const slipRef = optionalSlipRef(body.slip_ref);
+  if (status === "unclaim" || status === "deposit") assertRefUnused(db, fromCompanyId, slipRef);
   assertNotSelfCStatus(db, fromCompanyId, submittedCStatus);
 
   // REDEP 不绑银行、不动余额，与审批 / 手录 / 编辑一致（CONTEXT.md「REDEP」）：前端藏了 BANK 框，
@@ -1660,6 +1723,7 @@ function submitTransfer(db, fromCompanyId, body, actor) {
       },
       refs: fee ? [...ledgerRefs(ledger), ...ledgerRefs(fee)] : ledgerRefs(ledger),
     });
+    if (status === "unclaim" && slipRef) notifyPendingChanged(fromCompanyId, "bank_in");
 
     return {
       ledger,
@@ -1812,7 +1876,7 @@ function adjustBankBalance(db, companyId, bankId, body, actor) {
   });
 }
 
-function pendingCounts(db, companyId) {
+function pendingCounts(db, companyId, { signature = () => pendingTxSignature(db, companyId) } = {}) {
   const tx = db
     .prepare("SELECT COUNT(*) AS n FROM bank_tx_pending WHERE company_id = ? AND state = 'pending'")
     .get(companyId).n;
@@ -1828,13 +1892,16 @@ function pendingCounts(db, companyId) {
     pending_tx: tx,
     skipped_tx: skipped,
     total: tx,
-    pending_sig: pendingTxSignature(db, companyId),
+    pending_sig: signature(),
   };
 }
 
 // 接单区「要不要重拉」的指纹（2026-12-02）：以前页面只在待审单数变了才重拉，一进一出、
 // OCR 识别完、盘方状态变了、单据换图都要等 30 秒兜底才看得到。指纹覆盖接单区每行显示会变的字段，
-// 一变就重拉。待审单通常只有几十张，每次轮询现算即可。
+// 一变就重拉。待审单通常只有几十张，每次轮询现算即可。填了 REF 的充值单还带上账上同 REF 的流水：
+// 有人登记 / 改 / 删了那笔进账，别人页面上的「已到账」要马上跟着变。
+// 整份未认领名单的指纹也在里面（2026-12-27 右栏改成登记池）：一张待审单都没有时，名单变了也要推。
+// 开头的数字必须是待审单数（intakeSnapshot.gapFor 靠它放宽间隔）。
 function pendingTxSignature(db, companyId) {
   try {
     return pendingTxSignatureRaw(db, companyId);
@@ -1849,13 +1916,19 @@ function pendingTxSignatureRaw(db, companyId) {
       `SELECT COUNT(*) AS n, group_concat(part, '|') AS s FROM (
          SELECT id || ':' || COALESCE(platform_status, '') || ':' || COALESCE(ocr_status, '') || ':' ||
                 COALESCE(ocr_at, '') || ':' || COALESCE(slip_ref, '') || ':' || COALESCE(slip_ref_source, '') || ':' ||
-                COALESCE(attachment_url, '') || ':' || COALESCE(amount, '') AS part
-         FROM bank_tx_pending WHERE company_id = ? AND state = 'pending' ORDER BY id
+                COALESCE(attachment_url, '') || ':' || COALESCE(amount, '') || ':' || COALESCE(auto_claim_error, '') || ':' ||
+                CASE WHEN tx_type = 'DEPOSIT' AND COALESCE(slip_ref, '') <> '' THEN COALESCE((
+                  SELECT group_concat(l.id || '/' || l.status || '/' || l.bank_account_id || '/' || l.amount_in, ',')
+                  FROM bank_ledger l WHERE l.company_id = p.company_id AND l.slip_ref = p.slip_ref
+                ), '') ELSE '' END AS part
+         FROM bank_tx_pending p WHERE company_id = ? AND state = 'pending' ORDER BY id
        )`
     )
     .get(companyId);
-  if (!row || !row.n) return "0";
-  return row.n + ":" + require("crypto").createHash("sha1").update(String(row.s || "")).digest("hex").slice(0, 16);
+  const n = Number(row?.n || 0);
+  const pool = unclaimedSignature(db, companyId);
+  if (!n && !pool) return "0";
+  return n + ":" + require("crypto").createHash("sha1").update(`${row?.s || ""}#${pool}`).digest("hex").slice(0, 16);
 }
 
 module.exports = {

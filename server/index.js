@@ -15,6 +15,9 @@ const cfg = readConfig();
 
 getDb();
 seedAdmin(cfg);
+// 上次没落定的审批占位先读回来：必须在同步、自动配对、接受请求之前（lib/approvalHolds.js）。
+const restoredHolds = require("./lib/approvalHolds").restoreHolds(getDb());
+if (restoredHolds) console.warn("[approval] 上次停机时有审批没落定，占位已恢复：", restoredHolds);
 
 // 必须在 startScheduler 之前：拒绝启动时不能已经开始同步。
 const startupProblems = productionStartupProblems(cfg, getDb());
@@ -42,6 +45,13 @@ if (cfg.slipOcr !== false) {
   } catch (e) {
     console.warn("[slip-ocr] start failed:", e.message);
   }
+}
+
+// 进账自动配对审批（services/autoClaim.js，docs/adr/0002）：每家公司默认关，支付设置页开。
+try {
+  require("./services/autoClaim").startAutoClaim(getDb);
+} catch (e) {
+  console.warn("[auto-claim] start failed:", e.message);
 }
 
 // 数据库每日快照。同样整体 try/catch：备份起不来绝不能让 Web 服务起不来。
@@ -225,12 +235,12 @@ function pageLayout(title, active, body, script) {
     .filter(Boolean)
     .map((src) => `<script src="${src}"></script>`)
     .join("");
-  return `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="color-scheme" content="light dark"><title>${title} - NXC Report</title><link rel="icon" href="/favicon.ico" sizes="any"><link rel="icon" type="image/png" href="/brand/favicon-32.png"><link rel="apple-touch-icon" href="/brand/apple-touch-icon.png"><link rel="stylesheet" href="/css/style.css?v=20260812transferfix1"></head><body><a class="skip-link" href="#main-content">\u8df3\u5230\u4e3b\u5185\u5bb9</a><div class="ambient-field" aria-hidden="true"><span></span><span></span></div><div class="sidebar-backdrop" id="sidebar-backdrop"></div><button type="button" class="mobile-menu-btn" id="mobile-menu-btn" aria-label="\u6253\u5f00\u5bfc\u822a" title="\u6253\u5f00\u5bfc\u822a" aria-controls="sidebar" aria-expanded="false"><img class="brand-symbol" src="/brand/nxc-icon.png" alt="" width="38" height="38"></button><div class="layout"><aside class="sidebar" id="sidebar" aria-label="\u4e3b\u5bfc\u822a"><div class="brand-mark"><button type="button" class="brand-toggle" id="sidebar-expand-btn" aria-controls="sidebar" aria-label="\u5c55\u5f00\u5bfc\u822a" title="\u5c55\u5f00\u5bfc\u822a"><img class="brand-symbol" src="/brand/nxc-icon.png" alt="" width="38" height="38"></button><div class="brand-copy"><h2>NXC</h2><p>Report</p></div><button type="button" class="sidebar-collapse-btn icon-btn" id="sidebar-collapse-btn" aria-controls="sidebar" aria-label="\u6536\u8d77\u5bfc\u822a" title="\u6536\u8d77\u5bfc\u822a"><i data-lucide="chevron-left"></i><span class="icon-fallback" aria-hidden="true">\u2039</span></button></div><div class="company-bar glass-control" id="company-bar"><label for="company-select">\u5f53\u524d\u516c\u53f8</label><select id="company-select" aria-describedby="company-sync"></select><span id="company-sync" class="company-sync-hint" aria-live="polite">\u6b63\u5728\u8bfb\u53d6...</span></div><nav class="nav-stack" aria-label="\u5de5\u4f5c\u533a"><div class="nav-section nav-primary">${homeLink}</div>${bankGroup}<div class="nav-section nav-primary">${primaryLinks}</div><details class="nav-group"${insightOpen}><summary><span class="nav-summary-label"><i data-lucide="sparkles"></i><span>\u6d1e\u5bdf</span></span><i data-lucide="chevron-down" class="nav-chevron"></i></summary><div class="nav-children">${insightLinks}</div></details><details class="nav-group" id="nav-monthly-group"${monthlyOpen} hidden><summary><span class="nav-summary-label"><i data-lucide="calendar-range"></i><span>MONTHLY REPORT</span></span><i data-lucide="chevron-down" class="nav-chevron"></i></summary><div class="nav-children">${monthlyLinks}</div></details><details class="nav-group" id="nav-settings-group"${settingsOpen} hidden><summary><span class="nav-summary-label"><i data-lucide="sliders-horizontal"></i><span>\u8bbe\u7f6e</span></span><i data-lucide="chevron-down" class="nav-chevron"></i></summary><div class="nav-children">${settingsLinks}</div></details></nav><div class="sidebar-footer"><div class="user-info"><div class="user-avatar" aria-hidden="true">OP</div><div class="user-copy"><span class="user-label">Operator</span><strong id="current-user" translate="no">-</strong></div><button type="button" class="sidebar-theme-btn icon-btn" aria-label="切换主题" title="切换主题"><i data-lucide="moon"></i></button><button type="button" class="logout-btn icon-btn" id="logout-btn" aria-label="\u9000\u51fa\u767b\u5f55" title="\u9000\u51fa\u767b\u5f55"><i data-lucide="log-out"></i></button></div></div></aside><main class="main" id="main-content" tabindex="-1"><section class="page-shell"><div class="page-actions"><div class="sync-state" id="global-sync-state" data-state="loading"><span class="sync-indicator" aria-hidden="true"></span><span class="sync-copy" role="status" aria-live="polite"><strong id="global-sync-text">\u6b63\u5728\u8bfb\u53d6\u540c\u6b65\u72b6\u6001</strong><small id="global-sync-time"></small></span></div><button type="button" class="lang-toggle" id="lang-toggle" translate="no" aria-label="\u5207\u6362\u8bed\u8a00" title="\u5207\u6362\u8bed\u8a00"><span data-lang-choice="zh">中</span><span data-lang-choice="en">EN</span></button><button type="button" class="theme-toggle icon-btn" id="theme-toggle" aria-label="\u5207\u6362\u4e3b\u9898" title="\u5207\u6362\u4e3b\u9898"><i data-lucide="moon"></i></button></div>${body}</section></main></div>${MOBILE_TABBAR}<script src="/vendor/lucide-1.65.0.min.js"></script><script src="/vendor/gsap-3.12.5.min.js"></script><script src="/js/alarm.js?v=20261110alarm2"></script><script src="/js/modal-guard.js?v=20261106drill1"></script><script src="/js/app.js?v=20260802platformsound3"></script><script src="/js/cross-company-alerts.js?v=20261113tab1"></script><script src="/js/balance-alerts.js?v=20261110alarm1"></script><script src="/js/mobile-table-drawer.js?v=20261109mtd2"></script><script src="/js/customer-detail.js?v=20260731bankfix4"></script>${extra}</body></html>`;
+  return `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="color-scheme" content="light dark"><title>${title} - NXC Report</title><link rel="icon" href="/favicon.ico" sizes="any"><link rel="icon" type="image/png" href="/brand/favicon-32.png"><link rel="apple-touch-icon" href="/brand/apple-touch-icon.png"><link rel="stylesheet" href="/css/style.css?v=20261227pool1"></head><body><a class="skip-link" href="#main-content">\u8df3\u5230\u4e3b\u5185\u5bb9</a><div class="ambient-field" aria-hidden="true"><span></span><span></span></div><div class="sidebar-backdrop" id="sidebar-backdrop"></div><button type="button" class="mobile-menu-btn" id="mobile-menu-btn" aria-label="\u6253\u5f00\u5bfc\u822a" title="\u6253\u5f00\u5bfc\u822a" aria-controls="sidebar" aria-expanded="false"><img class="brand-symbol" src="/brand/nxc-icon.png" alt="" width="38" height="38"></button><div class="layout"><aside class="sidebar" id="sidebar" aria-label="\u4e3b\u5bfc\u822a"><div class="brand-mark"><button type="button" class="brand-toggle" id="sidebar-expand-btn" aria-controls="sidebar" aria-label="\u5c55\u5f00\u5bfc\u822a" title="\u5c55\u5f00\u5bfc\u822a"><img class="brand-symbol" src="/brand/nxc-icon.png" alt="" width="38" height="38"></button><div class="brand-copy"><h2>NXC</h2><p>Report</p></div><button type="button" class="sidebar-collapse-btn icon-btn" id="sidebar-collapse-btn" aria-controls="sidebar" aria-label="\u6536\u8d77\u5bfc\u822a" title="\u6536\u8d77\u5bfc\u822a"><i data-lucide="chevron-left"></i><span class="icon-fallback" aria-hidden="true">\u2039</span></button></div><div class="company-bar glass-control" id="company-bar"><label for="company-select">\u5f53\u524d\u516c\u53f8</label><select id="company-select" aria-describedby="company-sync"></select><span id="company-sync" class="company-sync-hint" aria-live="polite">\u6b63\u5728\u8bfb\u53d6...</span></div><nav class="nav-stack" aria-label="\u5de5\u4f5c\u533a"><div class="nav-section nav-primary">${homeLink}</div>${bankGroup}<div class="nav-section nav-primary">${primaryLinks}</div><details class="nav-group"${insightOpen}><summary><span class="nav-summary-label"><i data-lucide="sparkles"></i><span>\u6d1e\u5bdf</span></span><i data-lucide="chevron-down" class="nav-chevron"></i></summary><div class="nav-children">${insightLinks}</div></details><details class="nav-group" id="nav-monthly-group"${monthlyOpen} hidden><summary><span class="nav-summary-label"><i data-lucide="calendar-range"></i><span>MONTHLY REPORT</span></span><i data-lucide="chevron-down" class="nav-chevron"></i></summary><div class="nav-children">${monthlyLinks}</div></details><details class="nav-group" id="nav-settings-group"${settingsOpen} hidden><summary><span class="nav-summary-label"><i data-lucide="sliders-horizontal"></i><span>\u8bbe\u7f6e</span></span><i data-lucide="chevron-down" class="nav-chevron"></i></summary><div class="nav-children">${settingsLinks}</div></details></nav><div class="sidebar-footer"><div class="user-info"><div class="user-avatar" aria-hidden="true">OP</div><div class="user-copy"><span class="user-label">Operator</span><strong id="current-user" translate="no">-</strong></div><button type="button" class="sidebar-theme-btn icon-btn" aria-label="切换主题" title="切换主题"><i data-lucide="moon"></i></button><button type="button" class="logout-btn icon-btn" id="logout-btn" aria-label="\u9000\u51fa\u767b\u5f55" title="\u9000\u51fa\u767b\u5f55"><i data-lucide="log-out"></i></button></div></div></aside><main class="main" id="main-content" tabindex="-1"><section class="page-shell"><div class="page-actions"><div class="sync-state" id="global-sync-state" data-state="loading"><span class="sync-indicator" aria-hidden="true"></span><span class="sync-copy" role="status" aria-live="polite"><strong id="global-sync-text">\u6b63\u5728\u8bfb\u53d6\u540c\u6b65\u72b6\u6001</strong><small id="global-sync-time"></small></span></div><button type="button" class="lang-toggle" id="lang-toggle" translate="no" aria-label="\u5207\u6362\u8bed\u8a00" title="\u5207\u6362\u8bed\u8a00"><span data-lang-choice="zh">中</span><span data-lang-choice="en">EN</span></button><button type="button" class="theme-toggle icon-btn" id="theme-toggle" aria-label="\u5207\u6362\u4e3b\u9898" title="\u5207\u6362\u4e3b\u9898"><i data-lucide="moon"></i></button></div>${body}</section></main></div>${MOBILE_TABBAR}<script src="/vendor/lucide-1.65.0.min.js"></script><script src="/vendor/gsap-3.12.5.min.js"></script><script src="/js/alarm.js?v=20261226conn1"></script><script src="/js/modal-guard.js?v=20261106drill1"></script><script src="/js/app.js?v=20260802platformsound3"></script><script src="/js/cross-company-alerts.js?v=20261113tab1"></script><script src="/js/balance-alerts.js?v=20261110alarm1"></script><script src="/js/mobile-table-drawer.js?v=20261109mtd2"></script><script src="/js/customer-detail.js?v=20260731bankfix4"></script>${extra}</body></html>`;
 }
 
 // 交易页（/bank-ledger.html）与交易记录页（/bank-transactions.html）共用同一份 bank-ledger.js，
 // 按 .bkv2 的 data-view 分流（2026-11-10 拆页）。两页的版本号必须一起换。
-const BANK_LEDGER_SCRIPTS = ["/js/ledger-bank-pick.js?v=20261208ibank1", "/js/operation-target.js?v=20261106drill1", "/js/render-gate.js?v=20261106drill1", "/js/pending-filter.js?v=20261123slipref3", "/js/display-format.js?v=20261118papua1", "/js/cstatus-sheet.js?v=20261113dd4", "/js/bank-common.js?v=20261127bankfee1", "/js/split-allocation.js?v=20261128splitfee1", "/js/bank-ledger.js?v=20261210noreject1"];
+const BANK_LEDGER_SCRIPTS = ["/js/ledger-bank-pick.js?v=20261208ibank1", "/js/operation-target.js?v=20261106drill1", "/js/render-gate.js?v=20261106drill1", "/js/pending-filter.js?v=20261123slipref3", "/js/display-format.js?v=20261118papua1", "/js/cstatus-sheet.js?v=20261113dd4", "/js/bank-common.js?v=20261127bankfee1", "/js/split-allocation.js?v=20261128splitfee1", "/js/bank-ins.js?v=20261227pool1", "/js/pending-stream-client.js?v=20261226conn1", "/js/connection-alert.js?v=20261226conn1", "/js/bank-ledger.js?v=20261227pool1"];
 
 const pageRoutes = {
   "/": pageLayout(
@@ -378,6 +388,15 @@ const pageRoutes = {
 </div>
 </section>
 <section class="data-panel">
+<h2>进账自动审批</h2>
+<p class="modal-note">单据上自动识别的 REF、金额、收款账号三样都和「进账登记」一致时，系统自动审批这张充值单并在平台上分。员工手填 REF 的、钱包进账、超过单笔上限的都不会自动。上分不能撤回，只有 admin 能改。</p>
+<div class="settings-inline-form">
+<label class="trf-fee-check auto-claim-check"><input type="checkbox" id="auto-claim-on"> <span>开启自动审批</span></label>
+<div class="form-group"><label for="auto-claim-limit">单笔上限（留空 = 不限）</label><input id="auto-claim-limit" inputmode="decimal" autocomplete="off" translate="no"></div>
+<button type="button" class="btn btn-success btn-sm" id="auto-claim-save">保存</button>
+</div>
+</section>
+<section class="data-panel">
 <h2>STATUS</h2>
 <div class="settings-inline-form">
 <div class="form-group"><label>Title</label><input id="status-title" placeholder="10. NEW STATUS"></div>
@@ -397,7 +416,7 @@ const pageRoutes = {
 <div class="table-wrap data-surface"><table class="bank-table m-cards m-cstatus"><thead><tr><th>NAME</th><th>COMPANY</th><th>对平</th><th></th></tr></thead><tbody id="cstatus-rows"></tbody></table></div>
 </section>
 </div>`,
-    "/js/bank-settings.js?v=20261208audit1"
+    "/js/bank-settings.js?v=20261227pool1"
   ),
   "/telegram-settings.html": pageLayout(
     "Telegram 设置",
@@ -455,6 +474,7 @@ const pageRoutes = {
 </details>
 </div>
 </div>
+<div class="connection-alert" id="connection-alert" hidden role="alert"><strong class="connection-alert-title"></strong><span class="connection-alert-hint"></span><span class="connection-alert-time" aria-hidden="true"><span>已断线</span> <b class="connection-alert-clock" translate="no"></b></span><button type="button" class="btn btn-outline btn-xs connection-alert-mute" hidden>静音 20 分钟</button></div>
 <section class="bk-intake" id="bk-intake" aria-labelledby="bk-intake-title">
 <div class="bk-intake-head">
 <h2 class="bk-intake-title" id="bk-intake-title">接单区</h2>
@@ -469,21 +489,23 @@ const pageRoutes = {
 </section>
 <div class="bk-top">
 <section class="bk-banklist" id="bk-banklist" aria-label="运营中渠道"></section>
-<div class="bk-report-wrap" id="sheet-upper-wrap">
-<div class="bk-report-head"><h2 class="bk-report-title">今日报表</h2><button type="button" class="cstatus-drawer-btn" id="cstatus-drawer-btn" aria-haspopup="dialog" aria-controls="cstatus-drawer">C STATUS<b class="cstatus-drawer-badge" id="cstatus-drawer-badge" translate="no" hidden></b></button></div>
-<div class="bk-report-grid" id="sheet-upper">
-<section class="sheet-panel sheet-report-panel">
-<h3 class="sheet-panel-title">REPORT</h3>
-<table class="sheet-info-table sheet-report-table"><tbody id="sheet-report-rows"></tbody></table>
-</section>
-<section class="sheet-panel sheet-cstatus-panel">
-<h3 class="sheet-panel-title">C STATUS <span class="sheet-panel-sub">Help In / Out</span>
-</h3>
-<table class="sheet-info-table cstatus-summary-table" aria-label="C STATUS Help In / Out"><colgroup><col class="cstatus-col-name"><col class="cstatus-col-num"><col class="cstatus-col-num"><col class="cstatus-col-num"></colgroup><thead><tr><th>NAME</th><th class="num-col">IN</th><th class="num-col">OUT</th><th class="num-col">Total</th></tr></thead>
-<tbody id="sheet-cstatus-rows"></tbody></table>
+<section class="bk-pool" id="bk-pool" aria-labelledby="bk-pool-title">
+<div class="bk-pool-head"><h2 class="bk-pool-title" id="bk-pool-title">进账登记</h2><span class="bank-in-auto" id="bank-in-auto" hidden><span>自动审批</span> <b id="bank-in-auto-state"></b><a class="bank-in-auto-link" href="/bank-settings.html">去设置</a></span><button type="button" class="cstatus-drawer-btn" id="cstatus-drawer-btn" aria-haspopup="dialog" aria-controls="cstatus-drawer">C STATUS<b class="cstatus-drawer-badge" id="cstatus-drawer-badge" translate="no" hidden></b></button></div>
+<div class="bk-pool-body">
+<div class="bank-in-head">
+<div class="form-group bank-in-bank-group"><label for="bank-in-bank">进账户口</label><select id="bank-in-bank"></select></div>
+<div class="form-group"><label for="bank-in-date">到账日期</label><input id="bank-in-date" type="date"></div>
+<div class="form-group"><label for="bank-in-time">时间</label><input id="bank-in-time" type="time" step="60"></div>
+</div>
+<div class="bank-in-rows" id="bank-in-rows"></div>
+<div class="bank-in-foot"><button type="button" class="btn btn-outline btn-sm" id="bank-in-add">+ 加一笔</button><span class="bank-in-sum" id="bank-in-sum" translate="no"></span><button type="button" class="btn btn-success btn-sm" id="bank-in-submit">登记</button></div>
+<p id="bank-in-err" class="form-error" role="alert" aria-live="polite"></p>
+<section class="bank-in-list-wrap" aria-label="未认领">
+<div class="bank-in-list-head"><h3><span>未认领</span> <b id="bank-in-list-sum" translate="no"></b></h3><input id="bank-in-search" type="search" autocomplete="off" placeholder="搜 REF / 金额 / 户口" aria-label="搜 REF / 金额 / 户口"></div>
+<div class="bank-in-list" id="bank-in-list"></div>
 </section>
 </div>
-</div>
+</section>
 </div>
 <div class="reconcile-alert" id="reconcile-alert" hidden role="status" aria-live="polite"></div>
 <datalist id="status-datalist"></datalist>
@@ -697,7 +719,7 @@ const pageRoutes = {
 <div class="audit-drawer-body" id="audit-drawer-body"></div>
 </aside>
 </div>`,
-    "/js/audit-history.js?v=20261123reject1"
+    "/js/audit-history.js?v=20261225bankin1"
   ),
   "/admin-users.html": pageLayout(
     "\u8d26\u53f7\u7ba1\u7406",
@@ -772,7 +794,7 @@ const globalFeedbackHtml = '<div class="app-toast-stack" id="app-toast-stack" ar
 // i18n.js holds the dictionary + translation engine. It is injected into <head> (ahead of the
 // render-blocking stylesheet) so the first paint is already in the saved language, instead of
 // painting Chinese and rewriting it after the two vendored scripts at the end of <body> load.
-const i18nHeadHtml = '<script src="/js/i18n.js?v=20261208audit1"></script>';
+const i18nHeadHtml = '<script src="/js/i18n.js?v=20261227pool1"></script>';
 // One full translation pass at the end of <body>, where the whole document
 // exists but the two vendored scripts below have not been fetched yet. Anything
 // painted while they load is already in the right language. Must come after
@@ -781,10 +803,10 @@ const i18nBootHtml = '<script src="/js/i18n-boot.js"></script>';
 
 for (const route of Object.keys(pageRoutes)) {
   pageRoutes[route] = pageRoutes[route]
-    .replace('<link rel="stylesheet" href="/css/style.css?v=20260812transferfix1">', i18nHeadHtml + '<link rel="stylesheet" href="/css/style.css?v=20260812transferfix1">')
+    .replace('<link rel="stylesheet" href="/css/style.css?v=20261227pool1">', i18nHeadHtml + '<link rel="stylesheet" href="/css/style.css?v=20261227pool1">')
     .replace('<div class="company-bar glass-control" id="company-bar">', '<div class="company-bar glass-control" id="company-bar">' + companyCompactEntryHtml)
     .replace('<script src="/vendor/lucide-1.65.0.min.js"></script>', globalFeedbackHtml + i18nBootHtml + '<script src="/vendor/lucide-1.65.0.min.js"></script>')
-    .replace('/css/style.css?v=20260812transferfix1', '/css/style.css?v=20261208layout5')
+    .replace('/css/style.css?v=20261227pool1', '/css/style.css?v=20261226conn1')
     .replace('/js/customer-detail.js?v=20260731bankfix4', '/js/customer-detail.js?v=20261109mtd1')
     .replace('/css/style.css?v=20260802topbarflow1', '/css/style.css?v=20261001archive1')
     .replace('/js/app.js?v=20260802platformsound3', '/js/app.js?v=20261207payoutslip1');
@@ -899,10 +921,14 @@ const port = cfg.port || 3000;
 // 可被直接访问，完全绕过隧道与 Cloudflare Access。
 // 留 cfg.host 兜底供本机开发（可填 0.0.0.0），生产 config 不写该字段。
 const host = cfg.host || "127.0.0.1";
-app.listen(port, host, () => {
+const server = app.listen(port, host, () => {
   console.log("[trader-dashboard] http://" + host + ":" + port);
   console.log("[trader-dashboard] config:", configPath());
   console.log("[trader-dashboard] db:", dbPath());
   console.log("[trader-dashboard] admin login:", cfg.admin.username);
   if (cfg.demoTenant) console.log("[trader-dashboard] demo tenant company id: demo");
 });
+// 空闲连接留得比前面的代理久（cloudflared 默认 90 秒）。Node 默认 5 秒就关：代理正好拿这条连接发下一个请求时，
+// 员工那边就是一次莫名其妙的「请求失败」，页面上点的审批也会这样断掉。
+server.keepAliveTimeout = 95 * 1000;
+server.headersTimeout = 100 * 1000;

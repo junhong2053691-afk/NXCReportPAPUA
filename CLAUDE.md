@@ -72,13 +72,18 @@
 >   **两张都在盘方上分**、本地只记一张；同一户口两张提现同时审（各自够、合起来不够），两张都在盘方完成、第二张本地被余额闸拦下。
 >   现在 `routes/banks.js` 的 approve 在 `prepareApproval` 之后**紧接着（中间不许有 await）**`placeHold`（REF + 户口要付的金额 + 手续费），
 >   `finally` 释放；`prepareApproval` 查 REF 时看 `refHeldBy`，`assertCanPayFromBank(…, selfTxId)` 扣掉别人的 `heldCentsForBank`。
->   写账事务里的余额复查照旧（ADR 0001）。只在进程内存里——服务是单进程，别拆成多进程跑审批。测试 `approval-holds.test.js`。
+>   写账事务里的余额复查照旧（ADR 0001）。判断只看进程内存——服务是单进程，别拆成多进程跑审批。测试 `approval-holds.test.js`。
+>   **占位在回写盘方之前落库**（`bank_tx_pending.approval_hold`，2026-12-26 压测强杀场景撞出来：盘方给 A 上了分、本地没入账就被杀，
+>   重启后同 REF 的 B 又上一次分）。结果没落定（盘方已完成但本地写账失败、或查不到盘方结果）就不放；启动时 `restoreHolds` 必须在
+>   同步 / 自动配对 / 监听端口之前。何时放开见 `CONTEXT.md`「审批途中停机」。改 `runApproval` 时 `persist` / `keep` / `settled` 三处都要留着。
 >   **残留**：调钱弹窗转出（`submitTransfer`）本来就不查余额，也不看占位；回写那几百毫秒里有人从同一户口调钱出去，
 >   第二张提现仍可能在写账时被余额闸拦下（盘方已完成）。要堵得先改 ADR 0001 / 调钱的规矩。
 > - **极限压测 `scripts/stress/run.js`（2026-12-09）**：本机假盘方 + 临时库 + 子进程跑真的 `server/index.js`（`server-entry.js`
 >   只放行验证码、把 `cdn.stress.test` 的单据图改到本机取），按每秒 3～5 单造单（再加突发），8 个模拟员工审批 / 驳回并故意撞车，
 >   3 个模拟标签页开推送流 + 轮询，跑完逐张对账（漏单 / 双计 / 盘方本地不一致 / 余额 / 同 REF / 回单）。`--faults` 加盘方故障。
->   **不碰真盘方、不碰真库**。改接单 / 审批 / 回写 / OCR 后跑一次：`node scripts/stress/run.js`（约 5 分钟），退出码 0 才算过。
+>   **不碰真盘方、不碰真库**。改接单 / 审批 / 回写 / OCR 后跑一次：`node scripts/stress/run.js --profile=peak`（约 6 分钟），退出码 0 才算过；
+>   动了断线 / 重试再加跑 `--profile=peak --burst-seconds=0 --scenario=all`（约 17 分钟）。延迟与断开也算不及格，退出码 3 = 脚本自己卡了、要重跑。
+>   **一次只跑一轮**，电脑上别同时跑别的重活（报告里的 `machine_noise` 会记）。每轮报告留在 `scripts/stress/reports/`。
 >   子进程带 `--expose-gc`，每 30 秒完整 GC 一次，`STRESS_METRIC` 里的 `retained_mb` = GC 后还留着的堆，**看泄漏只看它**（`heap_mb` 是 V8 懒回收的样子）。
 >   同一轮还修了两处随数据量变慢 / 涨内存的东西：
 >   - **`bank_ledger(company_id, tx_id)` 复合索引**（`idx_ledger_company_tx`）：没有它 SQLite 给接单区每张提现算已付时挑
@@ -131,7 +136,7 @@
 >     变化来源 = `lib/pendingEvents.js` 的 `notifyPendingChanged`（入队 / 换图 / 盘方状态 / OCR 写回，合并后 `setImmediate` 发，
 >     调用方在事务里也没事）+ 每秒指纹巡检。OCR 订阅同一通知、进队即做（`createOcrLoop` 的 `kick`）；
 >     `fetchReceipt` 按地址内存缓存 10 分钟，OCR 和缩略图共用一次下载。测试 `intake-push.test.js`。
-> - **接单区放大 + 客户单据（2026-11-23 用户要求）**：接单区挪到交易页工具栏下面、渠道列表与今日报表**之前**；
+> - **接单区放大 + 客户单据（2026-11-23 用户要求）**：接单区挪到交易页工具栏下面、渠道列表与右栏**之前**；
 >   最左是客户付款单据缩略图，点开 `#receipt-viewer` 看大图。（卡片排法 2026-12-02 已被下面「接单区分栏」取代。）
 >   单据地址 = 盘方 `details.slip`（`sync.js` 的 `attachmentUrlFromTransaction`），存 `bank_tx_pending.attachment_url`，
 >   `enqueuePendingTx` 每轮跟盘方对（后补 / 换图跟着换，没给图不清掉）。图由 `GET /api/banks/pending-tx/:txId/receipt`
@@ -169,6 +174,43 @@
 >   不传 error）沿用，改 REF / 存草稿成功才清——以前下一轮刷新就冲掉，行高一缩一涨像「鬼畜」；和「REF 已入账过」同一件事时只留一条；
 >   `.pend-ref-note` 必须 `white-space: normal`（td 继承了 nowrap，长提示会压到日期 / 时间格上）；REF 已入账过的单点审批在前端直接拦，
 >   排在「单据对不上」确认之前。测试 `pending-ref-note.test.js`。
+> - **进账登记 + 自动配对审批（2026-12-25 用户要求，规矩见 `CONTEXT.md`「进账登记」、`docs/adr/0002`）**：银行 REF 库 = 账上的 `unclaim`，不另建表。
+>   `lib/bankIns.js` 登记（`POST /bank-ins`）/ 认领（`convertUnclaimToDeposit`，**同一行** UPDATE 成 deposit）/ 撤回；`lib/slipRef.js` 的
+>   `claimForPending` 判配对，`prepareApproval` 配到时**锁户口、跳过运营中限制、金额不同 409**。`bank_ledger.claim_entry_time` 有值 = 认领来的
+>   （存原到账时间），`DELETE /ledger/:id` 遇到它走撤回而不是回收站。转换时必须清 `transfer_group_id`，否则被当成拆分批次。
+>   人工与自动审批共用 `lib/approvalFlow.js`（预检 → 占位 → 回写 → 写账），**别在路由里另写一份**。
+>   `services/autoClaim.js` 订阅 `onPendingChanged` + 30 秒兜底，公司开关 `companies.auto_claim` 默认关，`auto_claim_limit` = 0 是**不限金额**（2026-12-27 用户定）；
+>   条件全在 `autoClaimMatch`，**放宽任何一条先改 ADR 0002**。删过流水的单置 `bank_tx_pending.auto_claim_blocked`，绝不再自动。
+>   按待审单逐行跑的查询用 `lib/stmtCache.js` 的 `cachedStmt`（逐行重新 `prepare` 曾让 300 张积压的列表从 55ms 涨到 150ms），
+>   自动配对先在 SQL 里筛掉没登记的单再逐张看，测试 `bank-ins.test.js` 数着编译次数。查 unclaim 的 SQL 用 `UNCLAIMED_SQL`（写法是为了走部分索引 `idx_ledger_unclaim`）；接单区指纹带同 REF 流水，登记后别人的页面才会刷新。
+>   页面：`bank-ins.js`（交易页右栏常驻的登记池 `#bk-pool`）、`bank-ledger.js` 的 `syncClaimLock`（锁 BANK）、支付设置页开关。
+>   **登记池取代今日报表（2026-12-27 用户要求）**：交易页不再画 REPORT（`renderReportPanel` / TOTAL WIN/LOSE 那套前端已删），登记弹窗与按钮也没了。
+>   **后端 `/daily-report` 与 `loadDailyReport` 保留**——渠道余额、TOTAL BALANCE、对平报警都靠它。名单靠 `GET /pending-tx` 的 `unclaimed_sig` 判断要不要重拉，
+>   这个指纹也在接单区指纹里，所以别人登记 / 认领后大家的池马上更新，待审单为 0 时也一样。
+> - **钱包进账（2026-12-27 用户定，规矩见 `CONTEXT.md`「钱包进账」）**：Wantok Wallet 顾客单据与银行的 REF 完全不同，按金额 + 收款户口配，**人按审批，`autoClaim.js` 明确排除，别放开**。
+>   `bank_ledger.bank_in_kind='wallet'`、`payer_ref` = 顾客单据的长码。规则都在 `lib/slipRef.js`（`walletClaimsFor` / `resolveWalletClaim` / `findPayerRefConflict`），
+>   审批请求带 `claim_ledger_id`（0 = 都不是）。占位除长码外也占银行 REF（`approvalHolds.js` 的 `claimRef`，落库与重启恢复都带），
+>   少了它两张钱包单同时审会在盘方上两次分。查钱包候选只在有长码单 / 钱包登记时才跑。测试 `wallet-claim.test.js`。
+>   测试 `bank-ins.test.js`、`claim-approve.test.js`、`auto-claim.test.js`（共用 `tests/helpers/bankInsApp.js`）。
+> - **高峰不延迟 + 断线自动接回（2026-12-26 用户定，规矩见 `CONTEXT.md`「接单区推送」里的两节，上线清单 `docs/papua-vps-checklist.md`）**：
+>   及格线 = 每秒 5 单、突发每秒 20 单 × 60 秒、15 个员工，来单到页面稳态 p99 ≤ 3 秒 / 突发 ≤ 5 秒 / 最慢 ≤ 10 秒，0 次意外断开。
+>   - **`lib/readCache.js`**：`GET /api/banks`、`/daily-report`、`/pending-tx`、`/pending-counts` 和指纹共用一份结果，靠 `total_changes()` +
+>     `data_version` 判断库动没动过。**给这几个接口加不来自主库的东西（时间、内存状态），必须写进 key 或放在缓存外面**；返回值大家共用，不许改。
+>     接单区列表另按「期」共用（`lib/intakeSnapshot.js`）：列表里新加的字段要么进 `pendingTxSignature`，要么进 `GET /pending-tx` 的 token，否则最多旧 5 秒。
+>   - **随一天单量变慢的计算不许每个请求都跑**：渠道列表、今日报表走 `pacedRead`（重算 ≤ 主线程约一成），快线按 `TX_BATCH` 分批让出主线程。
+>     新加「扫当天全部流水」的接口照这个挂，并拿一小时长跑（`--profile=peak --minutes=60`）看事件循环有没有越来越长。
+>   - **`getDb()` 的 `prepare` 会复用语句**：不许用 `iterate` / `pluck` / `raw` / `setReadBigInts`（`read-cache.test.js` 拦）。
+>   - **`lib/intakeHealth.js`** 管接单线的超时（4 秒）与重试（1～3 秒；Invalid Access 15 秒 / 1 分钟 / 5 分钟，**别改密**），10 秒没成功 = 断线，
+>     随 `/pending-counts` 的 `intake` 给页面。接回时 `catchUpCompleted` 单独补一次已完成的单，不排快线的队。
+>   - **接单线会补发请求**（`hedgeMs`，`platform.js` 的 `fetchText`）：平时很快、这次 1 秒没回就再发一个一样的，谁先回用谁。只用于只读的拉单，**回写（`apiCallOnce`）绝不许补发**。
+>   - **列表的 REF 提示一次查完**（`slipRef.trackedLedgerByRef`）：条件必须和审批用的 `findSlipRefConflict` / `findUnclaimsByRef` 一致，改一边要改两边，`slip-ref.test.js` 用随机数据比着。
+>   - **压测延迟不过先录剖面再改**：`--cpu-prof`（带 `--scenario` 时采最后一个场景恢复后的 40 秒，服务与脚本各一份；这一轮过了临时目录会被删）。
+>     脚本一个进程扮演 18 个浏览器，积压 1400 张时曾经自己 95% 忙，量出来的是它的延迟——现在 ETag 相同的回包只解析一次、缩略图照真页面每栏只取前 50 张。
+>   - **页面**：`connection-alert.js`（红条 + `alarm.js` 的 `connection` 节奏）、`pending-stream-client.js`（重连 + 45 秒看门狗）。
+>     推送带着新指纹，页面直接重拉列表，不再先问计数。
+>   - **快线跨午夜**：上次成功是昨天就从昨天拉起（`quickTransactionWindow`）。
+>   - **本机 Node 24.15.0 在 Windows 上会随机原生崩溃**（`0xC0000409`，没有任何日志，nodejs/node#62991，24.16 起修了）：连接大量断开时更容易撞上。
+>     前面「换 worker 那轮原生崩溃」多半也是它。看到这个退出码先查 `node --version`，别急着改代码。
 > - **C STATUS 按选项自动收起（2026-11-23 用户要求：PAPUA 很少用）**：公司在 `bank_c_status_options` 里一个选项都没有
 >   （且当天没有 C STATUS 报表行 / 对平告警 / 流水）就收起来，规则只有 `bank-common.js` 的 `BC.usesCStatus` 一份；
 >   在支付设置里加一个选项就自动回来。只管显示，**后端口径、对平、月报、Telegram 都不动**。页面在 `body` 上切
@@ -468,7 +510,7 @@ $env:TUNNEL_EDGE_IP_VERSION="4"
 | `/` | `home.js` | 首页看板 |
 | `/transactions.html` | `transactions.js` | 实时交易 |
 | `/customers.html` | `customers.js` | 客户列表 + 分群 |
-| `/bank-ledger.html` | `bank-ledger.js` | 交易（原「当日流水」）：运营中渠道列表（勾实时收款、余额/上限进度条，点行去交易记录）+ 列表底部 TOTAL BALANCE + 右侧今日报表（REPORT 上 / C STATUS 下，含 TOTAL WIN/LOSE）+ 接单区（平台单审批 / 已跳过）+ 调钱 |
+| `/bank-ledger.html` | `bank-ledger.js` | 交易（原「当日流水」）：运营中渠道列表（勾实时收款、余额/上限进度条，点行去交易记录）+ 列表底部 TOTAL BALANCE + 右侧进账登记池（PAPUA 2026-12-27 起取代今日报表，C STATUS 收在抽屉里）+ 接单区（平台单审批 / 已跳过）+ 调钱 |
 | `/bank-channels.html` | `bank-channels.js` | 支付渠道：全部渠道汇总 + 运营中 / 封禁中 / 已归档 + 渠道编辑 / 转出余额 |
 | `/bank-transactions.html` | `bank-ledger.js`（`data-view="records"`） | 交易记录：流水表（渠道 / STATUS / 搜索筛选、编辑、最近删除、OPERATOR 列） |
 | `/company-settings.html` | `company-settings.js` | 公司/API + 各公司 Telegram Bot（admin） |

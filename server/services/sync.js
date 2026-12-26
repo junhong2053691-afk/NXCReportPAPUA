@@ -444,6 +444,7 @@ async function fetchTransactionsInRange(startKey, endKey, cfg, opts = {}) {
   if (opts.maxPages != null) fetchOpts.maxPages = opts.maxPages;
   if (opts.companyId) fetchOpts.companyId = opts.companyId;
   if (opts.returnMeta) fetchOpts.returnMeta = true;
+  if (opts.api) fetchOpts.api = opts.api;
   return fetchAllPages(
     "/transactions/getAllTransactions",
     extra,
@@ -455,36 +456,79 @@ async function fetchTransactionsInRange(startKey, endKey, cfg, opts = {}) {
 // 平台待审单直连（lib/platformPending.js）：快线额外拉 status=PENDING 的单，**只进接单区、不进
 // transactions 表**——transactions 喂所有报表，待审单进去就会把没到账的钱算成充值。
 // 窗口从昨天 00:00 到今天 23:59：跨午夜还没审的单也要在。
-const PLATFORM_PENDING_MAX_PAGES = 30;
+// 盘方文档没写每页几条、我们要 200 条它给不给（scripts/probe-platform-paging.js 可以查）。要是每页只给 10 条，
+// 积压 300 张就是 30 页：一页一页拉要 4 秒多，新单跟着慢（2026-12-26 压测 --page-cap=10）。所以第一页之后并行拉，
+// 拉到一页就入队一页；页数上限按「每页 10 条也装得下 3000 张」放。只有一页时和以前一样只发一个请求。
+const PLATFORM_PENDING_MAX_PAGES = 300;
+const PLATFORM_PENDING_PARALLEL = 4;
+// 页数多到一轮拉不完一秒时，接单线每轮只看头尾：从第一页和最后一页往里翻，翻到一页没有新单就停（文档没写排序，
+// 新单不是在头就是在尾），每头最多 HEAD_PAGES 页；整份清点放到后台每 SWEEP_EVERY_MS 一次，兜住别的位置、换图和「谁不见了」。
+// 往里翻是 PARALLEL 页一批并行：一页一页等，突发时一轮要 3～4 秒，这几秒里的新单比头几页还多，漏下的只能等后台清点
+// （2026-12-26 终测 p99 27 秒）。
+const PLATFORM_PENDING_INLINE_PAGES = 4;
+const PLATFORM_PENDING_HEAD_PAGES = 21;
+const PENDING_SWEEP_EVERY_MS = 5 * 1000;
 
 // 「谁不见了」的补查每张单都要单独打一次盘方，接单线每 1 秒一轮时不必每轮都查。
 const PENDING_RECONCILE_EVERY_MS = 6 * 1000;
 const lastPendingReconcileAt = new Map();
 
-async function syncPlatformPending(db, companyId, { reconcile = true } = {}) {
+async function syncPlatformPending(db, companyId, { reconcile = true, api = {}, headOnly = false } = {}) {
   const { isWritebackEnabled, reconcileVanishedPending } = require("../lib/platformPending");
   if (!isWritebackEnabled(db, companyId)) return null;
   const today = todayKey();
-  const res = await fetchAllPages(
-    "/transactions/getAllTransactions",
-    { status: "PENDING", sDate: shiftDateKey(today, -1) + " 00:00:00", eDate: today + " 23:59:59" },
-    (data) => data.transactions || data.list || data.records || [],
-    { companyId, maxPages: PLATFORM_PENDING_MAX_PAGES, delayMs: 40, returnMeta: true }
-  );
-  const mapped = (res.rows || [])
-    .map(mapTransaction)
-    .filter((t) => t && t.id && (t.type === "DEPOSIT" || t.type === "WITHDRAW"))
-    // 盘方按 status=PENDING 筛过，这里再钉一次：万一回来别的状态，也绝不当待审入队。
-    .filter((t) => String(t.status || "").toUpperCase() === "PENDING");
+  const query = { status: "PENDING", sDate: shiftDateKey(today, -1) + " 00:00:00", eDate: today + " 23:59:59" };
+  const pageSize = Number(loadCfg().pageSize ?? 200);
   const { enqueuePendingTx } = require("../lib/bankApply");
-  const added = enqueuePendingTx(db, companyId, mapped);
+  const { releaseIfStillOpen } = require("../lib/approvalHolds");
+  const seenIds = new Set();
+  let added = 0;
+  const pullPage = async (pageIndex) => {
+    const askedAt = Date.now();
+    const data = await apiCall("/transactions/getAllTransactions", { ...query, pageIndex, pageSize }, 1, companyId, api);
+    const mapped = (data.transactions || data.list || data.records || [])
+      .map(mapTransaction)
+      .filter((t) => t && t.id && (t.type === "DEPOSIT" || t.type === "WITHDRAW"))
+      // 盘方按 status=PENDING 筛过，这里再钉一次：万一回来别的状态，也绝不当待审入队。
+      .filter((t) => String(t.status || "").toUpperCase() === "PENDING");
+    const fresh = enqueuePendingTx(db, companyId, mapped);
+    added += fresh;
+    for (const t of mapped) seenIds.add(t.id);
+    releaseIfStillOpen(companyId, mapped.map((t) => t.id), askedAt);
+    return { fresh, allFresh: fresh > 0 && fresh === mapped.length, totalPage: Number(data.totalPage || data.totalPages || 1) };
+  };
+  const first = await pullPage(0);
+  const { totalPage } = first;
+  if (headOnly && totalPage > PLATFORM_PENDING_INLINE_PAGES) {
+    const walk = async (page, step, edge) => {
+      for (let i = 1; edge.fresh && i < PLATFORM_PENDING_HEAD_PAGES; ) {
+        const n = edge.allFresh ? PLATFORM_PENDING_PARALLEL : 1; // 整页都是新的才一批拉，平时只多看一页
+        const batch = Array.from({ length: n }, (_, k) => page + step * (i + k)).filter((p) => p > 0 && p < totalPage - 1);
+        if (!batch.length) return;
+        edge = (await Promise.all(batch.map(pullPage))).at(-1); // 这一批最里面那页还有新单才接着翻
+        i += n;
+      }
+    };
+    // 两头先后翻，不同时翻：平时只有一头有新单，盘方同时收到的请求也少一半。
+    const [last] = await Promise.all([pullPage(totalPage - 1), walk(0, 1, first)]);
+    await walk(totalPage - 1, -1, last);
+    if (added) console.log("[sync]", companyId, "platform pending new:", added);
+    return { seen: seenIds.size, added, reconciled: null, seenIds: [...seenIds], complete: false, headOnly: true };
+  }
+  let nextPage = 1;
+  const lastPage = Math.min(totalPage, PLATFORM_PENDING_MAX_PAGES);
+  await Promise.all(
+    Array.from({ length: Math.min(PLATFORM_PENDING_PARALLEL, lastPage - 1) }, async () => {
+      while (nextPage < lastPage) await pullPage(nextPage++);
+    })
+  );
   // 列表没拉完整（页数超上限）时不判断「谁不见了」，否则会把没拉到的单误当成已处理去补查。
-  const complete = Number(res.totalPage || 1) <= PLATFORM_PENDING_MAX_PAGES;
+  const complete = totalPage <= PLATFORM_PENDING_MAX_PAGES;
   let reconciled = null;
-  if (!complete) console.warn("[sync]", companyId, "platform pending TRUNCATED: totalPage", res.totalPage);
-  else if (reconcile) reconciled = await reconcileVanishedPending(db, companyId, mapped.map((t) => t.id));
+  if (!complete) console.warn("[sync]", companyId, "platform pending TRUNCATED: totalPage", totalPage);
+  else if (reconcile) reconciled = await reconcileVanishedPending(db, companyId, [...seenIds]);
   if (added) console.log("[sync]", companyId, "platform pending new:", added);
-  return { seen: mapped.length, added, reconciled, seenIds: mapped.map((t) => t.id), complete };
+  return { seen: seenIds.size, added, reconciled, seenIds: [...seenIds], complete };
 }
 
 // 接单线（scheduler 每 1 秒一轮，2026-12-08 前是 2 秒）：只拉盘方 PENDING 单进接单区，**不排进 companyChains**——
@@ -498,6 +542,28 @@ async function syncPlatformPending(db, companyId, { reconcile = true } = {}) {
 // 查到什么记什么，和接单线谁先谁后都不影响对错（COMPLETED 只升级不降级）。
 const pendingIntakeBusy = new Set();
 const pendingReconcileBusy = new Set();
+const pendingSweepBusy = new Set();
+const lastPendingSweepAt = new Map();
+
+// 后台整份清点（只在页数多时用）。每家公司同时最多一次；失败了下一轮接单线会再排。
+function startPendingSweep(db, companyId, api) {
+  if (pendingSweepBusy.has(companyId)) return null;
+  if (Date.now() - (lastPendingSweepAt.get(companyId) || 0) < PENDING_SWEEP_EVERY_MS) return null;
+  pendingSweepBusy.add(companyId);
+  return syncPlatformPending(db, companyId, { reconcile: false, api })
+    .then(async (res) => {
+      if (res?.complete) await startPendingReconcile(db, companyId, res.seenIds);
+      return res;
+    })
+    .catch((err) => {
+      console.warn("[sync]", companyId, "platform pending sweep failed:", err?.message || err);
+      return null;
+    })
+    .finally(() => {
+      lastPendingSweepAt.set(companyId, Date.now());
+      pendingSweepBusy.delete(companyId);
+    });
+}
 
 function startPendingReconcile(db, companyId, seenIds) {
   if (pendingReconcileBusy.has(companyId)) return null;
@@ -511,13 +577,14 @@ function startPendingReconcile(db, companyId, seenIds) {
     .finally(() => pendingReconcileBusy.delete(companyId));
 }
 
-async function runPendingIntake({ companyId } = {}) {
+async function runPendingIntake({ companyId, api } = {}) {
   if (!companyId) throw new Error("runPendingIntake requires companyId");
   if (pendingIntakeBusy.has(companyId)) return null;
   pendingIntakeBusy.add(companyId);
   try {
     const db = getDb();
-    const res = await syncPlatformPending(db, companyId, { reconcile: false });
+    const res = await syncPlatformPending(db, companyId, { reconcile: false, api, headOnly: true });
+    if (res?.headOnly) res.sweeping = startPendingSweep(db, companyId, api);
     if (!res || !res.complete) return res;
     const now = Date.now();
     if (now - (lastPendingReconcileAt.get(companyId) || 0) >= PENDING_RECONCILE_EVERY_MS && !pendingReconcileBusy.has(companyId)) {
@@ -530,20 +597,51 @@ async function runPendingIntake({ companyId } = {}) {
   }
 }
 
-function quickTransactionWindow() {
+// 接单线刚接回来时补一次「断线期间下单、又在盘方后台审完」的单（2026-12-26 压测：盘方卡死 30 秒后，这种单要等快线
+// 那个卡住的请求 25 秒超时才进来）。它们已经不是 PENDING，接单线看不到；快线可能还卡着，所以不排它的队、自己拉一次。
+// 只入队：入队是幂等的，和快线谁先谁后都一样；报表用的 transactions 照旧由快线写。失败了也只是退回等快线。
+const catchUpBusy = new Set();
+async function catchUpCompleted({ companyId, sinceMs, api }) {
+  if (catchUpBusy.has(companyId)) return null;
+  catchUpBusy.add(companyId);
+  try {
+    const { enqueuePendingTx } = require("../lib/bankApply");
+    const cfg = loadCfg();
+    const win = quickTransactionWindow(new Date(sinceMs).toISOString());
+    let added = 0;
+    await Promise.all(["DEPOSIT", "WITHDRAW"].map(async (type) => {
+      const rows = await fetchTransactionsInRange(win.startKey, win.endKey, cfg, {
+        type, companyId, delayMs: 40, maxPages: Number(cfg.transactionQuickMaxPages || 50), api,
+      });
+      added += enqueuePendingTx(getDb(), companyId, rows.map(mapTransaction).filter((t) => t && t.id));
+    }));
+    if (added) console.log("[intake]", companyId, "补回断线期间已在盘方完成的单：", added);
+    return added;
+  } finally {
+    catchUpBusy.delete(companyId);
+  }
+}
+
+// 上一次拉成功是昨天的（断线跨过了午夜，或者就是午夜后的第一轮）：这一轮从昨天拉起，补上最后那几秒 / 断线期间
+// 在盘方完成的单，否则它们再也不会进接单区（2026-12-26）。最多补到昨天，和 PENDING 的拉取窗口同一个起点；
+// 从没拉成功过的（新公司）只拉今天，别把接手之前的老单翻出来。
+function quickTransactionWindow(lastOkAt) {
   const today = todayKey();
+  const lastDay = lastOkAt ? dateKeyFromIso(lastOkAt) : today;
+  const from = lastDay && lastDay < today ? shiftDateKey(today, -1) : today;
   // Always pull the full Sydney calendar day. Incremental watermarks miss earlier
   // deposits when the latest row is a later bonus/activity transaction.
   return {
-    startKey: today,
+    startKey: from,
     endKey: today,
-    sDate: today + " 00:00:00",
+    sDate: from + " 00:00:00",
     eDate: today + " 23:59:59",
     incremental: false,
     fullDay: true,
   };
 }
 
+const TX_BATCH = 250;
 async function syncTransactions(db, opts = {}) {
   const cfg = loadCfg();
   const today = todayKey();
@@ -554,7 +652,7 @@ async function syncTransactions(db, opts = {}) {
   let truncation = null;
 
   if (quick && !backfill) {
-    const win = quickTransactionWindow();
+    const win = quickTransactionWindow(opts.state?.lastFullDayTxSyncAt);
     opts._fullDay = win.fullDay;
     const maxPages = Number(cfg.transactionQuickMaxPages || 50);
     // Fast lane syncs only the latency-critical money types (deposits/withdrawals);
@@ -613,24 +711,33 @@ async function syncTransactions(db, opts = {}) {
     }
   }
 
+  // 分批做、批与批之间让出主线程：一天一万多张时一口气比完要卡半秒到一秒，接单区跟着顿（2026-12-26 长跑）。
+  // 每批自己是一个事务，入库和入队都是幂等的；中途出错，剩下的下一轮照样整天重来。
   const companyId = opts.companyId;
-  const mapped = raw
-    .map(mapTransaction)
-    .filter((t) => t && t.id)
-    .map((t) => ({ ...t, company_id: companyId }));
-  if (raw.length && mapped.length < raw.length) {
-    console.log("[sync] skipped", raw.length - mapped.length, "unsupported transaction types");
+  const { enqueuePendingTx } = require("../lib/bankApply");
+  const customerIds = new Set();
+  let saved = 0;
+  let kept = 0;
+  for (let i = 0; i < raw.length; i += TX_BATCH) {
+    if (i) await new Promise((resolve) => setImmediate(resolve));
+    const mapped = [];
+    for (const item of raw.slice(i, i + TX_BATCH)) {
+      const t = mapTransaction(item);
+      if (t && t.id) mapped.push(Object.assign(t, { company_id: companyId }));
+    }
+    kept += mapped.length;
+    for (const t of mapped) if (t.customer_id) customerIds.add(t.customer_id);
+    saved += upsertTransactions(db, mapped);
+    try {
+      enqueuePendingTx(db, companyId, mapped);
+    } catch (e) {
+      console.warn("[bank] enqueue pending:", e.message);
+    }
   }
-  const saved = upsertTransactions(db, mapped);
-  try {
-    const { enqueuePendingTx } = require("../lib/bankApply");
-    enqueuePendingTx(db, companyId, mapped);
-  } catch (e) {
-    console.warn("[bank] enqueue pending:", e.message);
-  }
+  if (kept < raw.length) console.log("[sync] skipped", raw.length - kept, "unsupported transaction types");
   return {
     saved,
-    customerIds: [...new Set(mapped.map((t) => t.customer_id).filter(Boolean))],
+    customerIds: [...customerIds],
     fullDay: Boolean(opts._fullDay),
     truncation,
   };
@@ -1274,6 +1381,7 @@ module.exports = {
   syncTransactions,
   syncPlatformPending,
   runPendingIntake,
+  catchUpCompleted,
   enrichCustomersFromTransactions,
   enrichCustomersFromIds,
   readSyncState,

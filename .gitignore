@@ -105,3 +105,6 @@ desktop.ini
 
 # 单据 OCR 的英文识别模型（services/slipOcr.js 首次使用时下载到 state 目录，本地默认是仓库根目录）
 *.traineddata
+
+# 压测报告（scripts/stress/run.js 每轮留一份摘要，全是假数据）
+scripts/stress/reports/

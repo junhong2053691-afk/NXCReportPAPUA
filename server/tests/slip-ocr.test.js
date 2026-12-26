@@ -47,6 +47,37 @@ test("不是刚好 16 位就不给 REF（画质很差时宁可空着让员工手
   assert.equal(parseSlipText("random text without ref").ref, "");
 });
 
+// Wantok Wallet 单据（2026-12-27 用户样本，tesseract 原文照抄：8cb2 被读成 8ch2）
+const WALLET = `You have made a 3rd Party Transfer of
+PGK50.00 from XX609 WalletPGK3.25
+
+to BSP 0001356089 Desc: Steel Ref No:
+63d0486b-6950-4108-8ch2-014ebf6bd42b
+`;
+const WALLET_REF = "63D0486B695041088CB2014EBF6BD42B";
+
+test("钱包单据：REF 是 8-4-4-4-12 的长码，形近字纠回十六进制；金额、账号照常", () => {
+  assert.deepEqual(parseSlipText(WALLET), { ref: WALLET_REF, amount: "50.00", account: "0001356089" });
+  assert.equal(parseSlipText("Ref No: 63dO486b-695O-4l08-Bcb2-014ebf6bd42b Thank you").ref, WALLET_REF, "O→0、l→1、B→8，后面的字不拼进来");
+  assert.equal(parseSlipText("Ref No: 63d0486b-6950-4108-\n8cb2-014ebf6bd42b").ref, WALLET_REF, "断行照样拼回");
+  assert.equal(parseSlipText("Ref No: 63D0486B-6950-4108-8CB2-014EBF6BD42B").ref, WALLET_REF, "大写的 B 就是 B");
+});
+
+test("钱包长码不完整、多一位、认不成十六进制：留空，不给半截", () => {
+  for (const bad of [
+    "63d0486b-6950-4108-8cb2-014ebf6bd42",
+    "63d0486b-6950-4108-8cb2-014ebf6bd42b7",
+    "63d0486b-6950-8cb2-014ebf6bd42b",
+    "63d0486b-6950-4108-8cb2",
+    "63d0486b-6950-4108-8cb2-014ebfwbd42b",
+  ]) assert.equal(parseSlipText("Ref No: " + bad).ref, "", bad);
+});
+
+test("钱包长码的置信度取组成它的那个词", () => {
+  const words = [{ text: "0001356089", confidence: 40 }, { text: "63d0486b-6950-4108-8ch2-014ebf6bd42b", confidence: 82.6 }];
+  assert.equal(refConfidence(words, WALLET_REF), 83);
+});
+
 test("金额取 of PGK 那个，不取 CurrPGK 余额；千分位去掉", () => {
   assert.equal(parseSlipText("Transfer of PGK1,250.00 from XX1 CurrPGK9.99 to BSP 0001").amount, "1250.00");
   assert.equal(parseSlipText("CurrPGK9.99").amount, "");
@@ -148,6 +179,7 @@ function setup() {
       ocr_attempts INTEGER NOT NULL DEFAULT 0, ocr_error TEXT NOT NULL DEFAULT '',
       ocr_ref TEXT NOT NULL DEFAULT '', ocr_amount TEXT NOT NULL DEFAULT '', ocr_account TEXT NOT NULL DEFAULT '',
       ocr_ref_conf INTEGER NOT NULL DEFAULT -1, ocr_at TEXT NOT NULL DEFAULT '',
+      auto_claim_error TEXT NOT NULL DEFAULT '',
       UNIQUE(company_id, tx_id)
     );
     CREATE TABLE bank_balance_log (id INTEGER PRIMARY KEY, bank_account_id INTEGER, tx_id TEXT UNIQUE, amount REAL);
@@ -313,7 +345,7 @@ test("接单区每 2 秒按指纹刷新（以前只比单数，OCR 结果要等 
   assert.match(page, /const INTAKE_POLL_MS = 2000;/);
   assert.match(page, /setInterval\(refreshPendingBadge, INTAKE_POLL_MS\)/);
   assert.match(page, /pending-counts\?lite=1/);
-  assert.match(page, /maybeRefreshIntake\(platformCount, d\.pending_sig\)/);
+  assert.match(page, /maybeRefreshIntake\(Number\(d\.pending_tx \|\| 0\), d\.pending_sig\)/);
 });
 
 test("「识别中」开关：队列没启动时 ocr_running 为 false，GET /pending-tx 带着它", () => {
@@ -322,7 +354,9 @@ test("「识别中」开关：队列没启动时 ocr_running 为 false，GET /pe
   const fs = require("node:fs");
   const path = require("node:path");
   const routes = fs.readFileSync(path.join(__dirname, "../routes/banks.js"), "utf8");
-  assert.match(routes, /res\.json\(\{ rows, count: rows\.length, ocr_running: isSlipOcrRunning\(\),/);
+  // 结果是大家共用的缓存（lib/readCache.js）：识别开没开不在库里，必须进缓存 key。
+  assert.match(routes, /const ocr = isSlipOcrRunning\(\);[\s\S]{0,320}`pending:\$\{cid\}:\$\{ocr\}`, \(\) => pendingTxPayload\(db, cid, ocr\)/);
+  assert.match(routes, /return \{ rows, count: rows\.length, ocr_running: ocrRunning,/);
   const page = fs.readFileSync(path.join(__dirname, "../../public/js/bank-ledger.js"), "utf8");
   assert.match(page, /slipOcrRunning = Boolean\(tx\.ocr_running\)/);
   assert.match(page, /if \(!slipOcrRunning \|\| !flags \|\| flags\.tx_type !== "DEPOSIT"\) return false;/, "队列不在跑就不挂「识别中」");
@@ -342,5 +376,5 @@ test("审批前二次确认：充值本户、单据金额 / 收款户对不上�
   assert.match(block, /if \(reason\) body\.reason = reason;/);
   // 服务端把 body.reason 写进 pending.approved 审计
   const apply = fs.readFileSync(path.join(__dirname, "../lib/bankApply.js"), "utf8");
-  assert.match(apply, /action: "pending\.approved",[\s\S]{0,200}reason: String\(body\.reason \|\| ""\)\.trim\(\)/);
+  assert.match(apply, /action: "pending\.approved",[\s\S]{0,400}reason: String\(body\.reason \|\| ""\)\.trim\(\)/);
 });

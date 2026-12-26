@@ -72,6 +72,58 @@ test("收款户与单据一致 / 不符、识别中：按选中的户和 OCR 结
   assert.deepEqual(texts(loadRefNoteParts({ ocrRunning: false })(row(""), fresh).html), [], "队列不在跑不挂");
 });
 
+// 钱包单（CONTEXT.md「钱包进账」）：候选由服务端给，页面只管预选、锁户口、要不要人选。
+function walletRow({ ref = "R1", mode = "bank" } = {}) {
+  const sel = { value: "", _html: "", set innerHTML(h) { this._html = h; this.value = ""; }, get innerHTML() { return this._html; } };
+  const box = { dataset: {}, hidden: true, querySelector: () => sel };
+  const els = { ".pend-ref-input": { value: ref }, ".pend-mode": { value: mode }, ".pend-wallet": box, ".pend-wallet-pick": sel };
+  return { sel, box, els, classList: { contains: () => false }, querySelector: (s) => els[s] || null };
+}
+function loadWallet() {
+  return new Function("esc", "normRef", "updateDepositSlipGate",
+    `${grab("claimOf")}\n${grab("refIsCurrent")}\n${grab("walletClaimsOf")}\n${grab("syncWalletPick")}; return { claimOf, walletClaimsOf, syncWalletPick };`
+  )(String, (v) => String(v || "").toUpperCase().replace(/[\s\-/]+/g, ""), () => {});
+}
+const claimRow = (id, bank = 1) => ({ ledger_id: id, bank_account_id: bank, bank_acc: "BSP" + bank, ref: "294EWTA" + id, entry_time: "2026-12-27 10:00:00" });
+
+test("钱包单：一笔预选并锁它的户口；几笔不预选；REF 改过没存 / REDEP 都不算", () => {
+  const w = loadWallet();
+  const tr = walletRow();
+  const flags = { slip_ref: "R1", slip_claim: null, wallet_claims: [claimRow(5, 9)] };
+  w.syncWalletPick(tr, flags);
+  assert.deepEqual([tr.box.hidden, tr.sel.value], [false, "5"]);
+  assert.equal(w.claimOf(tr, flags).bank_account_id, 9);
+  tr.els[".pend-ref-input"].value = "R2";
+  assert.equal(w.claimOf(tr, flags), null);
+  w.syncWalletPick(tr, flags);
+  assert.equal(tr.box.hidden, true);
+  tr.els[".pend-ref-input"].value = "r-1";
+  tr.els[".pend-mode"].value = "redeposit";
+  assert.deepEqual(w.walletClaimsOf(tr, flags), []);
+  const many = walletRow();
+  w.syncWalletPick(many, { ...flags, wallet_claims: [claimRow(5), claimRow(6)] });
+  assert.equal(many.sel.value, "");
+  assert.equal(w.claimOf(many, { ...flags, wallet_claims: [claimRow(5), claimRow(6)] }), null);
+});
+
+test("钱包单：员工选过的后台刷新不改；选的没了、说了「都不是」又来新登记，都要重新选", () => {
+  const w = loadWallet();
+  const tr = walletRow();
+  const flags = (...ids) => ({ slip_ref: "R1", slip_claim: null, wallet_claims: ids.map((id) => claimRow(id)) });
+  const pick = (v) => { tr.sel.value = v; tr.box.dataset.picked = "1"; };
+  w.syncWalletPick(tr, flags(5, 6));
+  pick("6");
+  w.syncWalletPick(tr, flags(5, 6, 7));
+  assert.equal(tr.sel.value, "6");
+  w.syncWalletPick(tr, flags(5, 7));
+  assert.equal(tr.sel.value, "", "选的那笔被别人认领了");
+  pick("0");
+  w.syncWalletPick(tr, flags(5));
+  assert.equal(tr.sel.value, "0");
+  w.syncWalletPick(tr, flags(5, 8));
+  assert.equal(tr.sel.value, "", "又登记了一笔：可能就是它");
+});
+
 test("报错钉在行上：后台刷新不传 error 时沿用，改 REF / 存成功才清", () => {
   const fn = grab("renderPendingRefNote");
   assert.match(fn, /if \(error === undefined\) error = tr\.dataset\.refError \|\| "";/);

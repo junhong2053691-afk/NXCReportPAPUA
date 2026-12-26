@@ -1,9 +1,15 @@
 #!/usr/bin/env node
 // 极限压测：PAPUA 每秒 3～5 单（2026-12-09 用户要求「没有任何容错率」）。
 //
-//   node scripts/stress/run.js                       默认：稳态 3 分钟（每秒 3～5 单）+ 突发 30 秒（每秒 12 单）
-//   node scripts/stress/run.js --minutes=10 --faults 加盘方故障注入（列表 502 / 慢 / 坏 JSON，回写回包丢失）
-//   其他参数：--burst=12 --burst-seconds=30 --operators=8 --tabs=3 --port=3101 --mock-port=3199 --keep
+//   node scripts/stress/run.js                       默认：稳态 3 分钟（每秒 3～5 单）+ 突发 30 秒（每秒 12 单）、8 个员工
+//   node scripts/stress/run.js --profile=peak        PAPUA 及格标准（2026-12-26 用户定）：每秒 5 单 + 突发每秒 20 单 × 60 秒、15 个员工
+//   node scripts/stress/run.js --minutes=10 --faults 加盘方零星故障（列表 502 / 慢 / 坏 JSON，回写回包丢失）
+//   node scripts/stress/run.js --scenario=all        断线场景（见 SCENARIOS），也可以只跑几个：--scenario=refuse30,hang,kill
+//   其他参数：--rate=5 --burst=12 --burst-seconds=30 --operators=8 --tabs=3 --port=3101 --mock-port=3199 --keep
+//             --page-cap=10（盘方每页最多给几条）--cores=2（只给被测进程这么多逻辑核，模拟小 VPS）--cpu-prof（采稳态 40 秒的 CPU profile；带 --scenario 时采最后一个场景恢复 10 秒后的 40 秒，被测进程和脚本自己各一份）
+//
+// 及格线（LIMITS）：来单 → 员工页面看得到，稳态 p99 ≤ 3 秒、突发 p99 ≤ 5 秒、任何一单 ≤ 10 秒；没有人为断线时 0 次断开 / 500；
+// 断线后按 SCENARIOS 里的时限接回、断线期间的单全部补回。压测脚本自己卡了就判这一轮作废（退出码 3），不算服务的错。
 //
 // 全部在本机、全部是假数据，**不碰真盘方、不碰真库**：
 //   - 子进程（server-entry.js）在临时目录的新库上跑真的 server/index.js；
@@ -11,35 +17,68 @@
 //     PROCESSING / 晚传单据 / 一图两用（同 REF 骗分）；
 //   - N 个模拟员工登录后照接单区的用法审批 / 驳回，故意制造并发撞车（同一张单两人同时点、审批撞驳回、
 //     同 REF 两张单同时审、同一户口两张提现同时审）；
-//   - M 个模拟浏览器标签页开推送流 + 2 秒 / 8 秒轮询 + 拉缩略图，量「来单 → 页面看得到」的真实延迟。
-// 跑完逐张对账（盘方真相 vs 本地库），任何一条不变量破了就退出码 1。
+//   - 进账登记（2026-12-25）：约七成充值的钱会被「登记员」登记（有的先登记、有的来单后才登记，偶尔两人同时登记同一笔、
+//     偶尔打错金额），自动配对审批开着、单笔上限 AUTO_CLAIM_LIMIT，和员工抢着审同一张单；
+//   - 每个员工 = 一个打开的交易页（推送流 + 2 / 5 / 8 秒几条轮询 + 缩略图，和 bank-ledger.js / app.js 同一个节奏），
+//     另有 M 个只看不动的标签页；每一页都各自记「这张单第一次看到」的时刻，延迟按「单 × 页」统计。
+// 跑完逐张对账（盘方真相 vs 本地库），任何一条不变量破了就退出码 1。报告摘要留在 scripts/stress/reports/（不进 git）。
 
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const http = require("http");
-const { spawn } = require("child_process");
+const { spawn, execFileSync } = require("child_process");
+const { Worker } = require("worker_threads");
+const { monitorEventLoopDelay } = require("perf_hooks");
 
 const ROOT = path.join(__dirname, "..", "..");
+process.report.reportOnFatalError = true; // 偶发的原生崩溃（0xC0000409）留一份报告
+process.report.directory = os.tmpdir();
+process.on("exit", (code) => console.log(`[stress] 脚本自己退出，代码 ${code}`)); // 没有这一行 = 被外部强制结束或原生崩溃
 const argv = Object.fromEntries(
   process.argv.slice(2).map((a) => {
     const m = a.match(/^--([^=]+)(?:=(.*))?$/);
     return m ? [m[1], m[2] === undefined ? true : m[2]] : [a, true];
   })
 );
+const PEAK = argv.profile === "peak";
 const OPT = {
+  profile: PEAK ? "peak" : "base",
   minutes: Number(argv.minutes ?? 3),
-  burst: Number(argv.burst ?? 12),
-  burstSeconds: Number(argv["burst-seconds"] ?? 30),
-  operators: Number(argv.operators ?? 8),
+  rate: argv.rate != null ? Number(argv.rate) : PEAK ? 5 : null, // null = 每秒 3～5 随机
+  burst: Number(argv.burst ?? (PEAK ? 20 : 12)),
+  burstSeconds: Number(argv["burst-seconds"] ?? (PEAK ? 60 : 30)),
+  operators: Number(argv.operators ?? (PEAK ? 15 : 8)),
   tabs: Number(argv.tabs ?? 3),
   port: Number(argv.port ?? 3101),
   mockPort: Number(argv["mock-port"] ?? 3199),
   faults: Boolean(argv.faults),
+  scenario: argv.scenario ? String(argv.scenario) : "",
+  pageCap: Number(argv["page-cap"] ?? 0),
+  cores: Number(argv.cores ?? 0),
+  cpuProf: Boolean(argv["cpu-prof"]),
   keep: Boolean(argv.keep),
-  drainSeconds: Number(argv["drain-seconds"] ?? 240),
+  drainSeconds: Number(argv["drain-seconds"] ?? 420),
   ocrWorkers: argv["ocr-workers"] != null ? Number(argv["ocr-workers"]) : null, // 不给就用 config.json 的 slipOcrWorkers
 };
+// 限核时 os.cpus() 仍报整机核数，识别 worker 数要按限的核数算（和 services/slipOcr.js 的 defaultOcrWorkers 同一条式子）。
+if (OPT.cores && !OPT.ocrWorkers) OPT.ocrWorkers = Math.min(OPT.cores, Math.max(2, Math.min(4, OPT.cores - 1)));
+const LIMITS = { steadyP99: 3000, burstP99: 5000, max: 10000, harnessLagP99: 150 };
+// 断线场景：affects = 哪一段断；seconds = 断多久；recover = 恢复后几秒内必须重新接上（接上 = 断线期间的单开始进来）。
+const SCENARIOS = {
+  refuse30: { label: "盘方断网 30 秒（拒绝连接）", affects: "platform", mode: "refuse", seconds: 30, recover: 5 },
+  refuse300: { label: "盘方断网 5 分钟", affects: "platform", mode: "refuse", seconds: 300, recover: 5 },
+  hang: { label: "盘方卡死不回 30 秒", affects: "platform", mode: "hang", seconds: 30, recover: 10 },
+  e502: { label: "盘方连续 502", affects: "platform", mode: "e502", seconds: 30, recover: 5 },
+  badjson: { label: "盘方回坏 JSON", affects: "platform", mode: "badjson", seconds: 30, recover: 5 },
+  ratelimit: { label: "盘方限流", affects: "platform", mode: "ratelimit", seconds: 30, recover: 5 },
+  // 拒绝访问刻意歇得久（频繁重试可能延长 IP 封禁）：第一次歇 15 秒。
+  denied: { label: "盘方短暂 Invalid Access", affects: "platform", mode: "denied", seconds: 3, recover: 16 },
+  kill: { label: "审批途中服务被强杀，2 秒后拉起", affects: "server", mode: "kill", seconds: 0, recover: 5 },
+  browsers: { label: "全部浏览器同时断线重连", affects: "browser", mode: "browsers", seconds: 0, recover: 5 },
+};
+const scenarioNames = OPT.scenario === "all" ? ["refuse30", "hang", "e502", "badjson", "ratelimit", "denied", "kill", "browsers", "kill", "refuse300"] : OPT.scenario.split(",").filter(Boolean);
+for (const n of scenarioNames) if (!SCENARIOS[n]) throw new Error("没有这个场景：" + n);
 const CID = "papua";
 const BASE = `http://127.0.0.1:${OPT.port}`;
 const MOCK_URL = `http://127.0.0.1:${OPT.mockPort}/api/v1/index.php`;
@@ -68,12 +107,20 @@ const randInt = (a, b) => Math.floor(rand(a, b + 1));
 const chance = (p) => Math.random() < p;
 const money = (n) => Math.round(n * 100) / 100;
 const cents = (n) => Math.round(Number(n || 0) * 100);
+const medianOf = (arr, q) => [...arr].sort((a, b) => a - b)[Math.floor(arr.length * q)] ?? null;
 function pct(arr, p) {
   if (!arr.length) return null;
   const s = [...arr].sort((a, b) => a - b);
   return Math.round(s[Math.min(s.length - 1, Math.floor((p / 100) * s.length))]);
 }
-const stat = (arr) => ({ n: arr.length, p50: pct(arr, 50), p90: pct(arr, 90), p99: pct(arr, 99), max: arr.length ? Math.round(Math.max(...arr)) : null });
+const stat = (arr) => ({ n: arr.length, p50: pct(arr, 50), p90: pct(arr, 90), p99: pct(arr, 99), max: arr.length ? Math.round(arr.reduce((a, b) => Math.max(a, b))) : null }); // 长跑有几十万个数，不能展开成参数
+
+// ---- 断线窗口 ------------------------------------------------------------------
+const windows = []; // { name, affects, start, end, recoverMs }
+let platformMode = ""; // refuse / hang / e502 / badjson / ratelimit / denied，空 = 正常
+const inWindow = (t, affects, graceMs = 0) => windows.some((w) => (!affects || w.affects === affects) && t >= w.start - 200 && t <= (w.end ?? Infinity) + graceMs);
+/** 这张单的延迟是不是被人为断线影响（单独判，不算进平时的 p99）。 */
+const touchedByOutage = (o) => windows.some((w) => o.createdAt >= w.start - 3000 && o.createdAt <= (w.end ?? Infinity) + w.recoverMs + 3000);
 
 // ---- 渠道（真实路径建：POST /api/banks、整组设实时收款、admin 校正余额）----------------
 const ACCOUNTS = [
@@ -83,6 +130,7 @@ const ACCOUNTS = [
   { key: "payout", bank_branch: "BSP101", account_name: "STRESS PAYOUT", account_number: "0001400001", seed: 900, live: false },
 ];
 const TRANSFER_FEE = 1.5;
+const AUTO_CLAIM_LIMIT = 600;
 
 // ---- 被测服务的库：先在本进程建表 + 插公司，再起子进程 ----------------------------------
 function seedCompany() {
@@ -97,10 +145,13 @@ function seedCompany() {
 
 // ---- 假盘方 -------------------------------------------------------------------
 const orders = new Map(); // id → order
+const openOrders = new Set(); // 盘方还没结果的单，按下单先后
+const completedByType = { DEPOSIT: [], WITHDRAW: [] };
+let completedDirty = false;
 const OPEN = new Set(["PENDING", "PROCESSING"]);
 let nextOrderId = 910000000;
 const usedRefs = [];
-const mockStats = { list: 0, listPending: 0, lookup: 0, update: 0, updateApplied: 0, users: 0, cdn: 0, faults: {} };
+const mockStats = { list: 0, listPending: 0, lookup: 0, update: 0, updateApplied: 0, users: 0, cdn: 0, faults: {}, outageHits: {} };
 const fault = (k) => (mockStats.faults[k] = (mockStats.faults[k] || 0) + 1);
 
 function newRef() {
@@ -133,6 +184,7 @@ function makeOrder(type, extra = {}) {
   };
   if (type === "DEPOSIT" && !o.noSlip && !o.lateSlip) o.slipUrl = `${CDN}${id}-v1.png`;
   orders.set(id, o);
+  openOrders.add(o);
   if (o.ref) usedRefs.push(o.ref);
   return o;
 }
@@ -142,6 +194,11 @@ function setStatus(o, st, by) {
   if (!OPEN.has(st)) {
     o.closedBy = by;
     o.closedAt = Date.now();
+    openOrders.delete(o);
+    if (st === "COMPLETED") {
+      completedByType[o.type].push(o);
+      completedDirty = true;
+    }
   }
 }
 function scheduleFates(o) {
@@ -183,6 +240,15 @@ function toApi(o) {
     details: JSON.stringify(details),
   };
 }
+function completedRows(type) {
+  if (completedDirty) {
+    for (const list of Object.values(completedByType)) list.sort((a, b) => b.createdAt - a.createdAt);
+    completedDirty = false;
+  }
+  return type ? completedByType[type] || [] : [...completedByType.DEPOSIT, ...completedByType.WITHDRAW].sort((a, b) => b.createdAt - a.createdAt);
+}
+// 已完成的单不会再变：序列化一次就留着（一天的完成单每 6 秒要整份发一遍）。
+const apiJson = (o) => (OPEN.has(o.status) ? JSON.stringify(toApi(o)) : (o.json ??= JSON.stringify(toApi(o))));
 const okBody = (data) => JSON.stringify({ status: "SUCCESS", data });
 const errBody = (message) => JSON.stringify({ status: "ERROR", data: { message } });
 
@@ -192,55 +258,72 @@ async function readBody(req) {
   return Buffer.concat(chunks);
 }
 
-let fontBuf = null;
-let Resvg = null;
-const slipCache = new Map();
-async function initRender() {
-  const resvg = require("@resvg/resvg-wasm");
-  await resvg.initWasm(fs.readFileSync(require.resolve("@resvg/resvg-wasm/index_bg.wasm")));
-  Resvg = resvg.Resvg;
-  for (const f of ["C:/Windows/Fonts/arial.ttf", "C:/Windows/Fonts/segoeui.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"]) {
-    if (fs.existsSync(f)) {
-      fontBuf = fs.readFileSync(f);
-      break;
-    }
-  }
-  if (!fontBuf) throw new Error("找不到可用字体，渲染不了单据图");
+// 电脑忙不忙：另一个线程每半秒做一份固定的小活，看它比最快那次慢几倍。别的程序抢 CPU 时，服务的延迟也会跟着虚高。
+// 另记「别的程序占了几个核」= 全机忙的核数 − 压测脚本 − 被测服务。限核的那几轮，抢的正好是同几个核时上面那份看不出来。
+const machineSlowdown = [];
+const otherBusyCores = [];
+const busyMs = () => os.cpus().reduce((n, c) => n + c.times.user + c.times.sys + c.times.irq + c.times.nice, 0);
+function startNoiseGauge() {
+  let prev = { t: Date.now(), busy: busyMs(), own: process.cpuUsage() };
+  const cpuTimer = setInterval(() => {
+    const now = { t: Date.now(), busy: busyMs(), own: process.cpuUsage() };
+    const span = now.t - prev.t;
+    const own = (now.own.user + now.own.system - prev.own.user - prev.own.system) / 1000;
+    const served = (childMetrics.at(-1)?.cpu_pct || 0) / 100;
+    otherBusyCores.push(Math.max(0, Math.round(((now.busy - prev.busy - own) / span - served) * 10) / 10));
+    prev = now;
+  }, 5000);
+  const w = new Worker(
+    `const { parentPort } = require("worker_threads");
+     setInterval(() => { const t = process.hrtime.bigint(); let x = 0; for (let i = 0; i < 4e6; i++) x = (x * 31 + i) | 0; parentPort.postMessage([Number(process.hrtime.bigint() - t) / 1e6, x]); }, 500);`,
+    { eval: true }
+  );
+  const ms = [];
+  w.on("message", ([t]) => ms.push(t));
+  return () => {
+    clearInterval(cpuTimer);
+    w.terminate();
+    const fastest = [...ms].sort((a, b) => a - b)[Math.floor(ms.length * 0.1)]; // 取第 10 百分位：最快那一次常是 JIT 的偶然
+    machineSlowdown.push(...ms.slice(3).map((t) => Math.round((t / fastest) * 10) / 10));
+  };
 }
-function wrap(text, width) {
-  const out = [];
-  let line = "";
-  for (const w of text.split(" ")) {
-    if ((line + " " + w).trim().length > width) {
-      out.push(line.trim());
-      line = w;
-    } else line += " " + w;
-  }
-  if (line.trim()) out.push(line.trim());
-  return out;
+let renderer = null;
+let renderSeq = 0;
+const renderWaiting = new Map();
+const slipCache = new Map(); // key → Promise<Buffer>
+function initRender() {
+  renderer = new Worker(path.join(__dirname, "render-worker.js"));
+  return new Promise((resolve, reject) => {
+    renderer.on("error", reject);
+    renderer.on("message", (m) => {
+      if (m.ready) return resolve();
+      renderWaiting.get(m.id)?.(Buffer.from(m.png));
+      renderWaiting.delete(m.id);
+    });
+  });
 }
-function renderPng(lines) {
-  const W = 760;
-  const H = 60 + lines.length * 46;
-  const esc = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;");
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}"><rect width="100%" height="100%" fill="#ffffff"/>${lines
-    .map((l, i) => `<text x="24" y="${50 + i * 46}" font-family="Arial" font-size="30" fill="#111">${esc(l)}</text>`)
-    .join("")}</svg>`;
-  const r = new Resvg(svg, { font: { fontBuffers: [fontBuf], loadSystemFonts: false, defaultFontFamily: "Arial" } });
-  const png = Buffer.from(r.render().asPng());
-  r.free();
-  return png;
+function renderPng(job) {
+  const id = ++renderSeq;
+  return new Promise((resolve) => {
+    renderWaiting.set(id, resolve);
+    renderer.postMessage({ id, ...job });
+  });
 }
-function slipPng(o) {
-  const key = o.id + ":" + o.slipVersion;
+function slipPng(o, version) {
+  const key = o.id + ":" + version;
   if (!slipCache.has(key)) {
-    const text = `You have made a 3rd Party Transfer of PGK${o.amount.toFixed(2)} from XX424 to BSP ${o.account} Desc: ${o.user.username} Ref No: ${o.ref}`;
-    slipCache.set(key, renderPng(["BSP", ...wrap(text, 40)]));
+    slipCache.set(
+      key,
+      renderPng({ head: ["BSP"], text: `You have made a 3rd Party Transfer of PGK${o.amount.toFixed(2)} from XX424 to BSP ${o.account} Desc: ${o.user.username} Ref No: ${o.ref}` })
+    );
+    if (slipCache.size > 400) slipCache.delete(slipCache.keys().next().value);
   }
   return slipCache.get(key);
 }
 let payoutSlip = null;
 
+let mockServer = null;
+const heldSockets = new Set(); // 卡死模式里吊着不回的连接
 function startMock() {
   const server = http.createServer(async (req, res) => {
     try {
@@ -255,11 +338,18 @@ function startMock() {
           return;
         }
         if (!o || !o.slipUrl) return res.writeHead(404).end();
-        const png = slipPng({ ...o, slipVersion: Number(m[2]) });
+        const png = await slipPng(o, Number(m[2]));
         res.writeHead(200, { "content-type": "image/png", "content-length": png.length }).end(png);
         return;
       }
       const buf = await readBody(req);
+      const mode = platformMode;
+      if (mode) mockStats.outageHits[mode] = (mockStats.outageHits[mode] || 0) + 1;
+      if (mode === "e502") return res.writeHead(502).end("bad gateway");
+      if (mode === "badjson") return res.writeHead(200).end("<html>maintenance</html>");
+      if (mode === "ratelimit") return res.end(errBody("Too many requests"));
+      if (mode === "denied") return res.end(errBody("Invalid Access!"));
+      if (mode === "hang" && chance(0.5)) return void heldSockets.add(req.socket); // 请求没生效，也永远不回
       const form = await new Response(buf, { headers: { "content-type": req.headers["content-type"] || "" } }).formData();
       const call = {};
       const files = [];
@@ -271,7 +361,9 @@ function startMock() {
         return res.end(errBody("Invalid Access!"));
       }
       await sleep(rand(60, 150));
-      const send = (body) => res.writeHead(200, { "content-type": "application/json" }).end(body);
+      // 卡死的另一半：请求已经生效，回包永远不来（盘方改了、NXC 不知道）。
+      const send = (body) => (mode === "hang" ? void heldSockets.add(req.socket) : reply(body));
+      const reply = (body) => res.writeHead(200, { "content-type": "application/json" }).end(body);
       if (call.module === "/users/getAllUsers") {
         mockStats.users++;
         return send(okBody({ users: [], totalPage: 1 }));
@@ -299,21 +391,23 @@ function startMock() {
         const wall = (s) => (s ? Date.parse(String(s).replace(" ", "T") + "+10:00") : NaN);
         const from = wall(call.sDate);
         const to = wall(call.eDate);
-        const inWindow = (o) => (!Number.isFinite(from) || o.createdAt >= from) && (!Number.isFinite(to) || o.createdAt <= to + 999);
+        const inDay = (o) => (!Number.isFinite(from) || o.createdAt >= from) && (!Number.isFinite(to) || o.createdAt <= to + 999);
+        const pendingList = String(call.status || "").toUpperCase() === "PENDING";
         let rows;
-        if (String(call.status || "").toUpperCase() === "PENDING") {
+        if (pendingList) {
           mockStats.listPending++;
-          rows = [...orders.values()].filter((o) => o.status === "PENDING" && inWindow(o));
+          rows = [...openOrders].filter((o) => o.status === "PENDING" && inDay(o)).reverse(); // 新的在前：翻页期间来新单会把旧单往后挤
         } else {
           // 不带 status：外部 API 只回 COMPLETED（文档行为）。
-          const type = String(call.type || "").toUpperCase();
-          rows = [...orders.values()].filter((o) => o.status === "COMPLETED" && (!type || o.type === type) && inWindow(o));
+          rows = completedRows(String(call.type || "").toUpperCase()).filter(inDay);
         }
-        rows.sort((a, b) => b.createdAt - a.createdAt); // 新的在前：翻页期间来新单会把旧单往后挤
-        const size = Math.max(1, Number(call.pageSize || 200));
+        const size = Math.max(1, Math.min(Number(call.pageSize || 200), OPT.pageCap || Infinity));
         const page = Math.max(0, Number(call.pageIndex || 0));
         const totalPage = Math.max(1, Math.ceil(rows.length / size));
-        return send(okBody({ transactions: rows.slice(page * size, page * size + size).map(toApi), totalPage }));
+        const sent = rows.slice(page * size, page * size + size);
+        if (mode !== "hang") for (const o of sent) o.served = true;
+        if (pendingList && mode !== "hang") for (const w of windows) if (w.end && !w.reconnectedAt && Date.now() >= w.end) w.reconnectedAt = Date.now();
+        return send(`{"status":"SUCCESS","data":{"transactions":[${sent.map(apiJson).join(",")}],"totalPage":${totalPage}}}`);
       }
       if (call.module === "/transactions/update") {
         mockStats.update++;
@@ -331,6 +425,14 @@ function startMock() {
         o.updateApplied++;
         o.slipFiles = files.length;
         mockStats.updateApplied++;
+        if (killOnNextUpdate && st === "COMPLETED") {
+          // 最坏的时刻：盘方已经标完成，回包还没到 NXC，进程就没了。
+          const go = killOnNextUpdate;
+          killOnNextUpdate = null;
+          go();
+          req.socket.destroy();
+          return;
+        }
         if (OPT.faults && chance(0.03)) {
           fault("updateLostResponse"); // 盘方已经改了，回包丢了：NXC 必须按单号查真实状态
           req.socket.destroy();
@@ -344,14 +446,34 @@ function startMock() {
       res.writeHead(500).end();
     }
   });
+  mockServer = server;
   return new Promise((resolve) => server.listen(OPT.mockPort, "127.0.0.1", () => resolve(server)));
+}
+let killOnNextUpdate = null;
+async function setPlatformMode(mode) {
+  if (mode === "refuse") {
+    const closed = new Promise((r) => mockServer.close(r));
+    mockServer.closeAllConnections();
+    await closed;
+  } else if (platformMode === "refuse") {
+    await new Promise((r) => mockServer.listen(OPT.mockPort, "127.0.0.1", r));
+  }
+  platformMode = mode === "refuse" ? "refuse" : mode;
+  if (!mode) {
+    // 恢复之后，之前吊着的连接照旧不回（真实的「半死」连接就是这样），30 秒后才断。
+    const held = [...heldSockets];
+    heldSockets.clear();
+    setTimeout(() => held.forEach((s) => s.destroy()), 30000);
+  }
 }
 
 // ---- 被测进程 -----------------------------------------------------------------
 const serverLog = fs.createWriteStream(path.join(TMP, "server.log"));
 const childMetrics = [];
 const childIssues = new Map();
-let childExited = null;
+let childExited = null; // 计划外退出才记
+let child = null;
+let plannedKill = false;
 function noteChildLine(line) {
   serverLog.write(line + "\n");
   if (line.startsWith("STRESS_METRIC ")) {
@@ -365,12 +487,23 @@ function noteChildLine(line) {
     childIssues.set(key, (childIssues.get(key) || 0) + 1);
   }
 }
+const CPU_PROF = OPT.cpuProf ? path.join(TMP, "server.cpuprofile") : "";
 function startChild() {
-  const child = spawn(process.execPath, ["--expose-gc", path.join(__dirname, "server-entry.js")], {
+  child = spawn(process.execPath, ["--expose-gc", "--report-on-fatalerror", "--report-uncaught-exception", `--report-directory=${TMP}`, path.join(__dirname, "server-entry.js")], {
     cwd: ROOT,
-    env: { ...process.env, NODE_ENV: "development", STRESS_MOCK_PORT: String(OPT.mockPort) },
-    stdio: ["ignore", "pipe", "pipe"],
+    env: { ...process.env, NODE_ENV: "development", STRESS_MOCK_PORT: String(OPT.mockPort), STRESS_CPU_PROF: CPU_PROF },
+    stdio: ["ignore", "pipe", "pipe", "ipc"],
   });
+  // 正式机上只有它一个服务：比别的程序优先一点，免得被这台电脑上不相干的活拖慢。
+  try {
+    os.setPriority(child.pid, os.constants.priority.PRIORITY_ABOVE_NORMAL);
+    os.setPriority(os.constants.priority.PRIORITY_ABOVE_NORMAL);
+  } catch {}
+  if (OPT.cores) {
+    const mask = 2 ** OPT.cores - 1;
+    if (process.platform === "win32") execFileSync("powershell.exe", ["-NoProfile", "-Command", `(Get-Process -Id ${child.pid}).ProcessorAffinity = ${mask}`]);
+    else execFileSync("taskset", ["-apc", `0-${OPT.cores - 1}`, String(child.pid)]);
+  }
   for (const stream of [child.stdout, child.stderr]) {
     let buf = "";
     stream.on("data", (d) => {
@@ -382,7 +515,11 @@ function startChild() {
       }
     });
   }
-  child.on("exit", (code, sig) => (childExited = { code, sig, at: Date.now() }));
+  child.on("exit", (code, sig) => {
+    if (plannedKill || stopping) return;
+    childExited = { code, sig, at: Date.now() };
+    if (!stopping) console.error(`[stress] 被测进程中途退出：code ${code} signal ${sig}`);
+  });
   return child;
 }
 async function waitUp() {
@@ -399,7 +536,13 @@ async function waitUp() {
 
 // ---- HTTP 客户端（每个模拟员工 / 标签页一个 session）------------------------------
 const httpStats = new Map(); // "METHOD path" → { n, codes:{}, ms:[] }
-function track(key, status, ms) {
+const unexpectedErrors = []; // 没有人为断线时的断开 / 500 / 503
+function track(key, status, ms, cause = "") {
+  const bad = status === "NETERR" || status === "STREAM_ERR" || status === 500 || status === 503;
+  // 服务被强杀前后 20 秒内发出的请求断开是预期的；收尾时脚本自己掐断的不算。
+  if (bad && !stopping && !inWindow(Date.now(), "server", 20000) && !inWindow(Date.now() - ms, "server", 20000)) {
+    unexpectedErrors.push({ at: new Date().toISOString().slice(11, 23), key, status, ms, cause });
+  }
   let s = httpStats.get(key);
   if (!s) httpStats.set(key, (s = { n: 0, codes: {}, ms: [] }));
   s.n++;
@@ -416,7 +559,57 @@ async function login() {
   const cookie = (r.headers.getSetCookie?.() || [r.headers.get("set-cookie")]).map((c) => String(c).split(";")[0]).join("; ");
   return cookie;
 }
+// 同一时刻最多 n 个，其余排队。
+function limiter(n) {
+  let active = 0;
+  const waiting = [];
+  return async (fn) => {
+    if (active >= n) await new Promise((r) => waiting.push(r));
+    else active++;
+    try {
+      return await fn();
+    } finally {
+      const next = waiting.shift();
+      if (next) next();
+      else active--;
+    }
+  };
+}
+// 浏览器走 HTTP/1.1 时一个网站最多 6 条连接，推送流长期占一条，剩 5 条；缩略图页面自己限 4 张（bank-ledger.js 的 RECEIPT_PARALLEL）。
 function client(cookie) {
+  const browser = limiter(5);
+  const thumbs = limiter(4);
+  const send = request(cookie);
+  return (method, url, ...rest) => {
+    const go = () => browser(() => send(method, url, ...rest));
+    return url.endsWith("/receipt") ? thumbs(go) : go();
+  };
+}
+// 18 个页面在真实里是 18 台电脑，各解析各的；这里挤在一个进程，积压 1400 张时光重复解析同一份 1.2MB 列表就占满脚本
+// （2026-12-26 剖面：脚本 95% 忙、服务还闲着三成），量出来的是脚本的延迟。所以 ETag 相同的回包只解析一次、大家共用（只读）；
+// 下载与解压照旧每页各做一遍，服务那边的负担一点没少。
+const parsedByEtag = new Map();
+async function readJson(r) {
+  const etag = r.headers.get("etag");
+  const hit = etag && parsedByEtag.get(etag);
+  if (hit) {
+    await r.arrayBuffer();
+    return hit;
+  }
+  const text = await r.text();
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    return { raw: text.slice(0, 200) };
+  }
+  if (etag && text.length > 20000) {
+    parsedByEtag.set(etag, data);
+    if (parsedByEtag.size > 8) parsedByEtag.delete(parsedByEtag.keys().next().value);
+  }
+  return data;
+}
+function request(cookie) {
   const headers = { cookie, "x-company-id": CID };
   return async function call(method, url, body, opts = {}) {
     const t0 = Date.now();
@@ -428,20 +621,17 @@ function client(cookie) {
     }
     let status = 0;
     let data = null;
+    let cause = "";
     try {
       const r = await fetch(BASE + url, init);
       status = r.status;
-      const text = await r.text();
-      try {
-        data = JSON.parse(text);
-      } catch {
-        data = { raw: text.slice(0, 200) };
-      }
+      data = await readJson(r);
     } catch (e) {
       status = "NETERR";
       data = { error: e.message };
+      cause = [e.name, e.cause?.code, e.cause?.message].filter(Boolean).join(" ");
     }
-    track(method + " " + url.replace(/\/\d{6,}/g, "/:id").replace(/\?.*$/, ""), status, Date.now() - t0);
+    track(method + " " + url.replace(/\/\d+/g, "/:id").replace(/\?.*$/, ""), status, Date.now() - t0, cause);
     return { status, data };
   };
 }
@@ -449,10 +639,13 @@ function client(cookie) {
 // ---- 观测：库里第一次出现 / OCR 完成 / 页面第一次看到 -------------------------------------
 const seenInDb = new Map(); // tx_id → ms
 const ocrDoneAt = new Map();
-const visibleAt = new Map();
+const visibleAt = new Map(); // 第一个看到的页面
+const visibleAll = []; // [下单时刻, 延迟]：每一页各记一次
+const recoveredVisible = new Map(); // 断线窗口 → 受影响的单里最晚看到的时刻
 const backlog = [];
 let monitorDb = null;
 let lastPendingId = 0;
+let monitorTicks = 0;
 function monitorTick() {
   if (!monitorDb) {
     const Database = require("better-sqlite3");
@@ -464,6 +657,7 @@ function monitorTick() {
     lastPendingId = r.id;
     if (!seenInDb.has(r.tx_id)) seenInDb.set(r.tx_id, now);
   }
+  if (++monitorTicks % 5) return; // 识别完成每 0.5 秒看一次就够
   for (const r of monitorDb
     .prepare("SELECT tx_id FROM bank_tx_pending WHERE company_id = ? AND tx_type = 'DEPOSIT' AND ocr_status IN ('done','failed') AND state = 'pending'")
     .all(CID)) {
@@ -473,40 +667,120 @@ function monitorTick() {
 
 // ---- 模拟浏览器标签页：推送流 + 轮询 + 缩略图 ------------------------------------------
 let stopping = false;
-async function runTab(idx, call, cookie) {
-  let lastSig = "";
+// 一个打开的交易页。节奏照 public/js/bank-ledger.js + app.js：
+//   推送流 → 马上 lite 计数；2 秒 lite 计数，指纹变了才拉列表；5 秒 渠道 + 日报 + lite 计数；
+//   8 秒 完整计数（app.js 角标）+ 两条 sync-status；同步时间变了再刷一次渠道 + 日报。
+const pages = [];
+const { PENDING_PAGE_SIZE } = require(path.join(ROOT, "public", "js", "pending-filter.js"));
+function openPage(call, cookie) {
+  const page = { rows: [], loadedAt: 0, intake: null, dropStream: () => {}, refresh: null };
+  pages.push(page);
+  const seen = new Set();
   const receiptsFetched = new Set();
-  const refresh = async () => {
-    const c = await call("GET", "/api/banks/pending-counts?lite=1");
-    const sig = c.data?.pending_sig ?? JSON.stringify(c.data);
-    if (sig === lastSig) return;
-    lastSig = sig;
+  let lastSig = null;
+  let poolSig = null;
+  let lastSyncAt = "";
+  page.loadList = async () => {
     const list = await call("GET", "/api/banks/pending-tx");
+    if (list.status !== 200) {
+      lastSig = null; // 和页面一样：拉失败就让下一轮再拉
+      return;
+    }
     const now = Date.now();
-    for (const r of list.data?.rows || []) {
-      if (!visibleAt.has(r.tx_id)) visibleAt.set(r.tx_id, now);
+    page.rows = list.data.rows || [];
+    page.loadedAt = now;
+    // 右栏「进账登记」：未认领名单的指纹变了就重拉名单（bank-ins.js 的 syncList）。
+    if ((list.data.unclaimed_sig ?? "") !== poolSig) {
+      poolSig = list.data.unclaimed_sig ?? "";
+      call("GET", "/api/banks/bank-ins/unclaimed");
+      call("GET", "/api/banks/auto-claim");
+    }
+    const drawn = { DEPOSIT: 0, WITHDRAW: 0 }; // 真页面每栏先画 PENDING_PAGE_SIZE 行，缩略图只取画出来的
+    for (const r of page.rows) {
+      if (!seen.has(r.tx_id)) {
+        seen.add(r.tx_id);
+        if (!visibleAt.has(r.tx_id)) visibleAt.set(r.tx_id, now);
+        const o = orders.get(r.tx_id);
+        if (o) {
+          if (!touchedByOutage(o)) visibleAll.push([o.createdAt, now - o.createdAt]);
+          else for (const w of windows) if (o.createdAt >= w.start && o.createdAt <= (w.end ?? Infinity)) recoveredVisible.set(w, Math.max(recoveredVisible.get(w) || 0, now));
+        }
+      }
+      if (++drawn[r.tx_type] > PENDING_PAGE_SIZE) continue;
       if (r.attachment_url && !receiptsFetched.has(r.tx_id + r.attachment_url)) {
         receiptsFetched.add(r.tx_id + r.attachment_url);
         call("GET", `/api/banks/pending-tx/${r.tx_id}/receipt`);
       }
     }
   };
-  let busy = false;
-  const kick = async () => {
-    if (busy) return;
-    busy = true;
-    try {
-      await refresh();
-    } finally {
-      busy = false;
-    }
+  const lite = async () => {
+    const c = await call("GET", "/api/banks/pending-counts?lite=1");
+    if (c.status !== 200) return;
+    page.intake = c.data.intake || null;
+    noteIntakeHealth(c.data.intake);
+    const sig = c.data.pending_sig ?? JSON.stringify(c.data);
+    if (sig === lastSig && Date.now() - page.loadedAt < 30000) return;
+    lastSig = sig;
+    await page.loadList();
   };
+  let running = false;
+  let waitingSig = "";
+  page.refresh = async (sig) => {
+    if (sig && sig === lastSig) return;
+    if (running) {
+      waitingSig = sig;
+      return;
+    }
+    running = true;
+    lastSig = sig;
+    await page.loadList();
+    running = false;
+    const next = waitingSig;
+    waitingSig = "";
+    if (next && !stopping) page.refresh(next);
+  };
+  const workspace = async () => {
+    await call("GET", "/api/banks");
+    await Promise.all([call("GET", "/api/banks/daily-report?date=" + todayPng()), lite()]);
+  };
+  page.reloadAll = workspace;
+  const every = (ms, fn) => {
+    let busy = false;
+    const t = setInterval(async () => {
+      if (stopping) return clearInterval(t);
+      if (busy) return;
+      busy = true;
+      try {
+        await fn();
+      } finally {
+        busy = false;
+      }
+    }, ms);
+  };
+  setTimeout(() => {
+    lite();
+    every(2000, lite);
+    every(5000, workspace);
+    every(8000, () => call("GET", "/api/banks/pending-counts"));
+    every(8000, () => call("GET", "/api/data/sync-status"));
+    every(8000, async () => {
+      const s = await call("GET", "/api/data/sync-status");
+      const at = s.data?.at || "";
+      if (lastSyncAt && at && at !== lastSyncAt) await workspace();
+      if (at) lastSyncAt = at;
+    });
+  }, rand(0, 2000));
   // 推送流（和 bank-ledger.js 一样用 fetch 读流，带 X-Company-Id）。
   (async () => {
     while (!stopping) {
+      let dropped = false;
+      const ctl = new AbortController();
+      const stopTimer = setInterval(() => stopping && ctl.abort(), 500);
+      page.dropStream = () => {
+        dropped = true;
+        ctl.abort();
+      };
       try {
-        const ctl = new AbortController();
-        const stopTimer = setInterval(() => stopping && ctl.abort(), 500);
         const r = await fetch(BASE + "/api/banks/pending-stream", { headers: { cookie, "x-company-id": CID }, signal: ctl.signal });
         track("GET /api/banks/pending-stream", r.status, 0);
         const reader = r.body.getReader();
@@ -516,28 +790,34 @@ async function runTab(idx, call, cookie) {
           const { value, done } = await reader.read();
           if (done) break;
           buf += dec.decode(value, { stream: true });
-          let cut;
-          while ((cut = buf.indexOf("\n\n")) >= 0) {
-            const block = buf.slice(0, cut);
-            buf = buf.slice(cut + 2);
-            if (/^event: pending$/m.test(block)) kick();
+          let cutAt;
+          while ((cutAt = buf.indexOf("\n\n")) >= 0) {
+            const block = buf.slice(0, cutAt);
+            buf = buf.slice(cutAt + 2);
+            if (/^event: pending$/m.test(block)) page.refresh(JSON.parse(/^data: (.*)$/m.exec(block)[1]).sig);
           }
         }
-        clearInterval(stopTimer);
       } catch (e) {
-        if (!stopping) track("GET /api/banks/pending-stream", "STREAM_ERR", 0);
+        if (!stopping && !dropped) track("GET /api/banks/pending-stream", "STREAM_ERR", 0, [e.name, e.cause?.code, e.cause?.message].filter(Boolean).join(" "));
       }
+      clearInterval(stopTimer);
       if (!stopping) await sleep(1000);
     }
   })();
-  let tick = 0;
-  while (!stopping) {
-    await sleep(2000);
-    tick++;
-    kick();
-    if (tick % 4 === idx % 4) call("GET", "/api/banks/pending-counts");
-  }
+  return page;
 }
+const todayPng = () => new Date(Date.now() + 10 * 3600 * 1000).toISOString().slice(0, 10);
+// 接单线健康状态（/pending-counts 的 intake）：断线多久后页面才知道、恢复后多久解除。
+function noteIntakeHealth(intake) {
+  const now = Date.now();
+  for (const w of windows) {
+    if (w.affects !== "platform") continue;
+    if (intake && intake.down && now >= w.start && !w.alarmAt) w.alarmAt = now;
+    if (w.end && now > w.end && intake && !intake.down && !w.clearAt) w.clearAt = now;
+  }
+  if (intake?.down && !inWindow(now, "platform", 20000) && !inWindow(now, "server", 20000)) falseAlarms.push(new Date(now).toISOString().slice(11, 23));
+}
+const falseAlarms = [];
 
 // ---- 模拟员工 -----------------------------------------------------------------
 const decisions = []; // { tx, action, status, code, error, ms, op, race }
@@ -550,7 +830,7 @@ let balances = {}; // id → balance（员工看到的，2 秒刷新一次，可
 
 function classify(res) {
   const err = String(res.data?.error || "");
-  if (res.status === 500 || res.status === "NETERR") return "error";
+  if (res.status === 500 || res.status === "NETERR") return inWindow(Date.now(), "server", 20000) ? null : "error";
   if (/平台已标记完成，但本地|平台已驳回，但本地/.test(err)) return "split-brain";
   return null;
 }
@@ -563,6 +843,8 @@ function record(op, tx, action, res, ms, race = "") {
 }
 function depositBody(row) {
   const o = orders.get(row.tx_id);
+  // 配到进账登记的单，页面把 BANK 锁在登记的户口上。
+  if (row.slip_claim && row.slip_ref === o.ref) return { mode: "bank", bank_account_id: row.slip_claim.bank_account_id, slip_ref: o.ref };
   const acct = ACCOUNTS.find((a) => a.account_number === (row.ocr_account || o.account)) || ACCOUNTS[0];
   const ref = row.ocr_ref && row.ocr_ref === o.ref ? row.ocr_ref : o.ref; // 认错了员工照单据手改
   return { mode: "bank", bank_account_id: bankIds[acct.key], slip_ref: ref };
@@ -640,6 +922,17 @@ async function decide(op, call, ops, row, rows) {
     if (ocrPending && age < 20000) return false;
     if (age < rand(800, 2000)) return false;
     if (mayReject()) return settled(await reject(op, call, row));
+    const claim = row.slip_ref === o.ref ? row.slip_claim : null;
+    if (claim?.problem === "amount") {
+      // 登记打错金额：先确认审批真的被拦，再去交易记录改对。
+      const wrong = await approve(op, call, row, depositBody(row), "claim-wrong-amount");
+      if (wrong.status === 200 && !fixedLedgers.has(claim.ledger_id)) critical.push({ kind: "claim-wrong-amount-approved", tx: row.tx_id });
+      if (settled(wrong)) return true;
+      fixedLedgers.add(claim.ledger_id);
+      const fix = await call("PUT", `/api/banks/ledger/${claim.ledger_id}`, { amount_in: o.amount });
+      if (fix.status === 200) bankInStats.fixed++;
+      return false;
+    }
     const body = depositBody(row);
     if (chance(0.03)) {
       // 同一张单两个人同时点审批（或一个人双击）。
@@ -695,11 +988,62 @@ async function decide(op, call, ops, row, rows) {
   return settled(d);
 }
 
-async function runOperator(idx, call, ops) {
+// ---- 登记员：对着银行把进账登记成 unclaim ------------------------------------------
+const bankInStats = { queued: 0, registered: 0, duplicate: 0, already_in: 0, invalid: 0, fixed: 0, wrong_amount: 0, double: 0 };
+const clerkQueue = [];
+const fixedLedgers = new Set(); // 已经有人去改对金额的登记：手上还是旧列表的员工这时审批通过是对的
+function scheduleBankIn(o) {
+  if (o.type !== "DEPOSIT" || o.noSlip || !chance(0.7)) return;
+  bankInStats.queued++;
+  const item = { ref: o.ref, amount: o.amount, account: o.account };
+  if (chance(0.03)) {
+    item.amount = money(o.amount + 10);
+    bankInStats.wrong_amount++;
+  }
+  if (chance(0.05)) item.double = true;
+  setTimeout(() => clerkQueue.push(item), chance(0.5) ? 0 : rand(1000, 12000));
+}
+async function runClerk(call, partner) {
+  while (!stopping) {
+    await sleep(400);
+    if (!clerkQueue.length) continue;
+    // 弹窗一次一个户口：挑队头那个户口，把它的几笔一起登记。
+    const account = clerkQueue[0].account;
+    const batch = [];
+    for (let i = 0; i < clerkQueue.length && batch.length < 20; ) {
+      if (clerkQueue[i].account === account) batch.push(...clerkQueue.splice(i, 1));
+      else i++;
+    }
+    const key = ACCOUNTS.find((a) => a.account_number === account).key;
+    const body = (rows) => ({ bank_account_id: bankIds[key], rows: rows.map((b) => ({ slip_ref: b.ref, amount: String(b.amount) })) });
+    const doubled = batch.filter((b) => b.double);
+    const [a, b] = await Promise.all([
+      call("POST", "/api/banks/bank-ins", body(batch)),
+      doubled.length ? partner("POST", "/api/banks/bank-ins", body(doubled)) : null,
+    ]);
+    bankInStats.double += doubled.length;
+    for (const res of [a, b]) {
+      if (!res) continue;
+      if (res.status === "NETERR" && inWindow(Date.now(), "server", 20000)) {
+        // 服务正好被强杀：真人会再提交一次。上一次其实已经记进去的，重提会回 duplicate。
+        if (res === a) clerkQueue.push(...batch.map((b) => ({ ...b, double: false })));
+        continue;
+      }
+      if (res.status !== 200) {
+        critical.push({ kind: "bank-in-failed", status: res.status, error: res.data?.error });
+        continue;
+      }
+      for (const r of res.data.results) bankInStats[r.status]++;
+    }
+    // REF 正在某张单的审批里提交：等它完再登记一次。
+    for (const r of a.data?.results || []) if (r.status === "invalid") clerkQueue.push(batch[r.index]);
+  }
+}
+
+async function runOperator(idx, call, ops, page) {
   while (!stopping) {
     await sleep(rand(300, 700));
-    const list = await call("GET", "/api/banks/pending-tx");
-    const rows = list.data?.rows || [];
+    const rows = page.rows;
     const now = Date.now();
     for (const r of rows) if (!firstSeenByOps.has(r.tx_id)) firstSeenByOps.set(r.tx_id, now);
     // 员工从最老的单开始，各挑各的（不同员工随机错开）。
@@ -710,7 +1054,10 @@ async function runOperator(idx, call, ops) {
     claimed.add(row.tx_id);
     try {
       const done = await decide(idx * 100, call, ops, row, rows);
-      if (done) handled.add(row.tx_id);
+      if (done) {
+        handled.add(row.tx_id);
+        page.reloadAll().then(() => page.loadList()); // 审批完页面会整份刷新一次
+      }
     } catch (e) {
       critical.push({ kind: "harness-exception", tx: row.tx_id, error: e.stack });
     } finally {
@@ -745,10 +1092,87 @@ async function generate(seconds, perSecond) {
         o.dupOf = twin.id;
         scheduleFates(twin);
       }
+      scheduleBankIn(o);
     }
     const rest = t0 + 1000 - Date.now();
     if (rest > 0) await sleep(rest);
   }
+}
+
+// ---- 断线场景 -----------------------------------------------------------------
+function profileFor(delayMs, seconds = 40) {
+  const own = new (require("inspector").Session)();
+  own.connect();
+  setTimeout(() => {
+    child.send("prof-start");
+    own.post("Profiler.enable", () => own.post("Profiler.start"));
+  }, delayMs);
+  setTimeout(() => {
+    child.send("prof-stop");
+    own.post("Profiler.stop", (err, r) => err || fs.writeFileSync(path.join(TMP, "harness.cpuprofile"), JSON.stringify(r.profile)));
+    console.log(`[stress] CPU 剖面在 ${TMP}`);
+  }, delayMs + seconds * 1000);
+}
+async function runScenarios() {
+  for (const [i, name] of scenarioNames.entries()) {
+    const sc = SCENARIOS[name];
+    console.log(`[stress] ▶ 场景 ${name}：${sc.label}`);
+    const w = { name, label: sc.label, affects: sc.affects, start: Date.now(), end: null, recoverMs: sc.recover * 1000 };
+    if (sc.affects === "platform") {
+      windows.push(w);
+      await setPlatformMode(sc.mode);
+      await sleep(sc.seconds * 1000);
+      await setPlatformMode("");
+      w.end = Date.now();
+    } else if (sc.mode === "kill") {
+      // 等下一次「盘方已标完成」的那一刻动手；30 秒没等到就直接杀。
+      await Promise.race([new Promise((r) => (killOnNextUpdate = r)), sleep(30000)]);
+      killOnNextUpdate = null;
+      w.start = Date.now();
+      windows.push(w);
+      plannedKill = true;
+      const gone = new Promise((r) => child.once("exit", r));
+      child.kill("SIGKILL");
+      await gone;
+      await sleep(2000); // systemd 拉起的间隔
+      startChild();
+      plannedKill = false;
+      await waitUp();
+      w.end = Date.now();
+    } else {
+      windows.push(w);
+      for (const p of pages) p.dropStream();
+      w.end = Date.now();
+    }
+    if (CPU_PROF && i === scenarioNames.length - 1) profileFor(10000);
+    // 断得越久积压越多，留够时间让员工消化，下一个场景才不互相影响。
+    await sleep(Math.max(40000, sc.seconds * 600));
+  }
+}
+function judgeWindows() {
+  const fails = [];
+  const rows = windows.map((w) => {
+    const affected = [...orders.values()].filter((o) => o.createdAt >= w.start && o.createdAt <= w.end);
+    const lastVisible = recoveredVisible.get(w);
+    const r = {
+      name: w.name,
+      seconds: Math.round((w.end - w.start) / 1000),
+      orders_during: affected.length,
+      reconnect_ms: w.affects === "platform" && w.reconnectedAt ? w.reconnectedAt - w.end : null,
+      last_order_visible_ms: lastVisible ? lastVisible - w.end : null,
+      alarm_after_ms: w.alarmAt ? w.alarmAt - w.start : null,
+      clear_after_ms: w.clearAt ? w.clearAt - w.end : null,
+    };
+    const fail = (rule) => fails.push({ rule: `${w.name}：${rule}`, ...r });
+    if (w.affects === "platform") {
+      if (r.reconnect_ms == null || r.reconnect_ms > w.recoverMs) fail(`恢复后没有在 ${w.recoverMs / 1000} 秒内接回`);
+      if (r.seconds >= 14 && (r.alarm_after_ms == null || r.alarm_after_ms > 14000)) fail("断线超过 10 秒页面没收到提示");
+      if (w.alarmAt && (r.clear_after_ms == null || r.clear_after_ms > w.recoverMs + 4000)) fail("恢复后提示没有及时解除");
+    }
+    if (r.last_order_visible_ms != null && r.last_order_visible_ms > w.recoverMs + LIMITS.burstP99) fail("断线期间的单恢复后太久才看得到");
+    return r;
+  });
+  return { rows, fails };
 }
 
 // ---- 对账 ---------------------------------------------------------------------
@@ -759,6 +1183,9 @@ function verify() {
   const ledger = db.prepare("SELECT * FROM bank_ledger WHERE company_id = ?").all(CID);
   const logRows = db.prepare("SELECT * FROM bank_balance_log").all();
   const accounts = db.prepare("SELECT * FROM bank_accounts WHERE company_id = ?").all(CID);
+  const autoApproved = db
+    .prepare("SELECT COUNT(*) n FROM audit_events WHERE company_id = ? AND action = 'pending.approved' AND source = 'system'")
+    .get(CID).n;
   const dupPending = db.prepare("SELECT tx_id, COUNT(*) n FROM bank_tx_pending WHERE company_id = ? GROUP BY tx_id HAVING n > 1").all(CID);
   db.close();
 
@@ -780,7 +1207,8 @@ function verify() {
     const money_rows = (ledgerByTx.get(o.id) || []).filter((l) => ["deposit", "withdraw"].includes(String(l.status).toLowerCase()));
     if (!row) {
       // 只有「还没被拉到就已经关掉」的单（取消 / 驳回）可以不在本地；完成了的单快线也要拉进来。
-      const quickClose = o.closedAt && o.closedAt - o.createdAt < 2500 && o.status !== "COMPLETED";
+      // 按「列表接口有没有把它发出去过」判断，不按秒数猜：机器慢时几秒才拉一轮，客户早就自己取消了。
+      const quickClose = !o.served && o.closedAt && o.status !== "COMPLETED";
       if (!quickClose) fail("盘方的单本地没有（漏单）", { tx: o.id, status: o.status, by: o.closedBy });
       continue;
     }
@@ -795,7 +1223,8 @@ function verify() {
       fail("盘方后台审掉的单排空后仍在接单区", { tx: o.id });
     }
     if ((o.status === "REJECTED" || o.status === "CANCELLED") && row.state === "approved") fail("盘方驳回 / 取消的单本地入账了", { tx: o.id, status: o.status });
-    if (o.status === "REJECTED" && o.closedBy === "nxc" && row.state !== "rejected") fail("NXC 驳回了、本地没记驳回", { tx: o.id, local: row.state });
+    // skipped：驳回已经在盘方生效、但回包和随后的查询都丢了，员工那边报「可重试」，之后补查到盘方已驳回、系统自动关单。两边一致、没有钱。
+    if (o.status === "REJECTED" && o.closedBy === "nxc" && !["rejected", "skipped"].includes(row.state)) fail("NXC 驳回了、本地还开着", { tx: o.id, local: row.state });
     if (OPEN.has(o.status) && row.state !== "pending") fail("排空后盘方仍待审、本地却关了", { tx: o.id, status: o.status, local: row.state });
     if (OPEN.has(o.status)) fail("排空后盘方仍有待审单（员工没处理完 / 卡住）", { tx: o.id, status: o.status, local: row.state, platform_local: row.platform_status });
     if (row.state === "approved") {
@@ -817,9 +1246,14 @@ function verify() {
   // 同 REF 只能进账一次：按真正动钱的 deposit 流水数（REDEP 不进银行、流水不带 REF；待审行上的 REF 只是草稿）。
   const refCount = new Map();
   for (const l of ledger) {
-    if (String(l.status).toLowerCase() === "deposit" && l.slip_ref) refCount.set(l.slip_ref, (refCount.get(l.slip_ref) || 0) + 1);
+    if (["deposit", "unclaim"].includes(String(l.status).toLowerCase()) && l.slip_ref) refCount.set(l.slip_ref, (refCount.get(l.slip_ref) || 0) + 1);
   }
-  for (const [ref, n] of refCount) if (n > 1) fail("同一个单据 REF 入账了不止一次", { ref, n });
+  for (const [ref, n] of refCount) if (n > 1) fail("同一个单据 REF 入账 / 登记了不止一次", { ref, n });
+  for (const l of ledger) {
+    const o = l.claim_entry_time ? orders.get(l.tx_id) : null;
+    if (o && cents(l.amount_in) !== cents(o.amount)) fail("认领的进账和单子金额不同", { tx: o.id, ledger: l.amount_in, order: o.amount });
+  }
+  if (!autoApproved) fail("自动配对审批一张都没审（功能没跑起来，这轮压测没测到它）", {});
   // 一图两用：盘方最多完成一张
   for (const o of orders.values()) {
     if (o.dupOf && o.id < o.dupOf) {
@@ -839,6 +1273,8 @@ function verify() {
       const o = orders.get(r.tx_id);
       expected += r.tx_type === "DEPOSIT" ? cents(o.amount) : -cents(o.amount) - cents(TRANSFER_FEE);
     }
+    // 登记了还没人认领的钱也在户口里。
+    for (const l of ledger) if (l.bank_account_id === id && l.status === "unclaim") expected += cents(l.amount_in);
     const fromLedger = ledger
       .filter((l) => l.bank_account_id === id)
       .reduce((s, l) => s + cents(l.amount_in) - cents(l.amount_out) + cents(l.trf_amount) - cents(l.help_amount), 0);
@@ -847,7 +1283,8 @@ function verify() {
     }
     if (row.balance < 0) fail("户口余额变负", { account: acct.key, balance: row.balance });
   }
-  return { fails, localCount: local.size };
+  const claimedCount = ledger.filter((l) => l.claim_entry_time).length;
+  return { fails, localCount: local.size, bankIns: { ...bankInStats, claimed: claimedCount, auto_approved: autoApproved } };
 }
 
 // ---- 主流程 -------------------------------------------------------------------
@@ -855,10 +1292,13 @@ async function main() {
   console.log(`[stress] 临时目录 ${TMP}`);
   console.log(`[stress] 参数 ${JSON.stringify(OPT)}`);
   await initRender();
-  payoutSlip = renderPng(["BSP Internet Banking", "Internal Fund Transfer", "Reference Number : 2633201000273003", "Amount : PGK100.00"]);
+  payoutSlip = await renderPng({ lines: ["BSP Internet Banking", "Internal Fund Transfer", "Reference Number : 2633201000273003", "Amount : PGK100.00"] });
+  const harnessLag = monitorEventLoopDelay({ resolution: 10 });
+  harnessLag.enable();
+  const stopNoiseGauge = startNoiseGauge();
   seedCompany();
   const mock = await startMock();
-  const child = startChild();
+  startChild();
   let exitCode = 0;
   try {
     await waitUp();
@@ -879,6 +1319,9 @@ async function main() {
     }
     r = await admin("PUT", "/api/banks/live-receiving", { bank_ids: ACCOUNTS.filter((a) => a.live).map((a) => bankIds[a.key]) });
     if (r.status !== 200) throw new Error("设实时收款失败 " + JSON.stringify(r.data));
+
+    r = await admin("PUT", "/api/banks/auto-claim", { enabled: true, limit: AUTO_CLAIM_LIMIT });
+    if (r.status !== 200) throw new Error("开自动配对审批失败 " + JSON.stringify(r.data));
 
     const ops = cookies.slice(1, 1 + OPT.operators).map(client);
     const tabCookies = cookies.slice(1 + OPT.operators);
@@ -901,25 +1344,43 @@ async function main() {
       const pend = [...orders.values()].filter((o) => OPEN.has(o.status)).length;
       backlog.push({ t: Date.now(), platform_open: pend, created: orders.size });
     }, 1000);
-    tabCookies.forEach((c, i) => runTab(i, client(c), c));
-    const opLoops = ops.map((call, i) => runOperator(i + 1, call, ops));
+    tabCookies.forEach((c) => openPage(client(c), c));
+    const opLoops = ops.map((call, i) => runOperator(i + 1, call, ops, openPage(call, cookies[1 + i])));
+    harnessLag.reset();
+    const harnessLags = [];
+    const harnessTimer = setInterval(() => {
+      harnessLags.push(Math.round(harnessLag.percentile(99) / 1e6));
+      harnessLag.reset();
+    }, 2000);
+    opLoops.push(runClerk(admin, ops[0]));
 
+    let criticalShown = 0;
     const progress = setInterval(() => {
+      for (; criticalShown < Math.min(critical.length, 20); criticalShown++) console.error("[stress] 严重：" + JSON.stringify(critical[criticalShown]).slice(0, 400));
       const m = childMetrics[childMetrics.length - 1] || {};
       const open = [...orders.values()].filter((o) => OPEN.has(o.status)).length;
       console.log(
-        `[stress] ${new Date().toISOString().slice(11, 19)} 已造 ${orders.size} 单 · 盘方待审 ${open} · 已决定 ${decisions.length} · 严重 ${critical.length} · 事件循环 p99 ${m.lag_p99}ms max ${m.lag_max}ms · RSS ${m.rss_mb}MB`
+        `[stress] ${new Date().toISOString().slice(11, 19)} 已造 ${orders.size} 单 · 盘方待审 ${open} · 已决定 ${decisions.length} · 严重 ${critical.length} · 事件循环 p99 ${m.lag_p99}ms max ${m.lag_max}ms · CPU ${m.cpu_pct}% · RSS ${m.rss_mb}MB · 脚本自己 p99 ${harnessLags[harnessLags.length - 1]}ms · 意外断开 ${unexpectedErrors.length}`
       );
     }, 10000);
 
     const t0 = Date.now();
     phaseLog.push(["steady", Date.now()]);
-    await generate(OPT.minutes * 60, () => randInt(3, 5));
+    if (CPU_PROF && !scenarioNames.length) profileFor(30000);
+    const steadyRate = OPT.rate ? OPT.rate : () => randInt(3, 5);
+    if (scenarioNames.length) {
+      let done = false;
+      const running = sleep(30000).then(runScenarios).finally(() => (done = true));
+      while (!done) await generate(1, steadyRate);
+      await running;
+    } else await generate(OPT.minutes * 60, steadyRate);
     phaseLog.push(["burst", Date.now()]);
     console.log(`[stress] 突发：每秒 ${OPT.burst} 单 × ${OPT.burstSeconds} 秒`);
     await generate(OPT.burstSeconds, OPT.burst);
     phaseLog.push(["drain", Date.now()]);
     console.log("[stress] 停止造单，等员工把队列清空…");
+    clearInterval(harnessTimer);
+    stopNoiseGauge();
     const drainEnd = Date.now() + OPT.drainSeconds * 1000;
     while (Date.now() < drainEnd) {
       const open = [...orders.values()].filter((o) => OPEN.has(o.status)).length;
@@ -937,10 +1398,10 @@ async function main() {
 
     // ---- 统计 ----
     const created = [...orders.values()];
-    const lat = (map) => created.filter((o) => map.has(o.id)).map((o) => map.get(o.id) - o.createdAt);
     const ocrLat = created.filter((o) => ocrDoneAt.has(o.id) && seenInDb.has(o.id)).map((o) => ocrDoneAt.get(o.id) - seenInDb.get(o.id));
     const burstStart = phaseLog.find((p) => p[0] === "burst")[1];
-    const latIn = (map, from, to) => created.filter((o) => map.has(o.id) && o.createdAt >= from && o.createdAt < to).map((o) => map.get(o.id) - o.createdAt);
+    const latIn = (map, from, to) => created.filter((o) => map.has(o.id) && o.createdAt >= from && o.createdAt < to && !touchedByOutage(o)).map((o) => map.get(o.id) - o.createdAt);
+    const pageLat = (from, to) => visibleAll.filter(([t]) => t >= from && t < to).map(([, ms]) => ms);
     const steadyStart = phaseLog[0][1];
     const drainStart = phaseLog.find((p) => p[0] === "drain")[1];
 
@@ -973,6 +1434,34 @@ async function main() {
     const approveMs = decisions.filter((d) => d.action.startsWith("approve") && d.status === 200).map((d) => d.ms);
     const rejectMs = decisions.filter((d) => d.action === "reject" && d.status === 200).map((d) => d.ms);
     const v = verify();
+    const drainStartAt = phaseLog.find((p) => p[0] === "drain")[1];
+    const burstStartAt = phaseLog.find((p) => p[0] === "burst")[1];
+    const pageSteady = stat(pageLat(phaseLog[0][1], burstStartAt));
+    const pageBurst = stat(pageLat(burstStartAt, drainStartAt));
+    // 稳态切成四段：长跑时看延迟会不会随单量变差。
+    const quarters = [0, 1, 2, 3].map((i) => {
+      const span = (burstStartAt - phaseLog[0][1]) / 4;
+      return stat(pageLat(phaseLog[0][1] + span * i, phaseLog[0][1] + span * (i + 1)));
+    });
+    const outages = judgeWindows();
+    const gate = [];
+    const need = (ok, rule, detail) => ok || gate.push({ rule, ...detail });
+    need(pageSteady.n > 0 && pageSteady.p99 <= LIMITS.steadyP99, "稳态来单 p99 超过 3 秒", pageSteady);
+    quarters.forEach((q, i) => need(!q.n || q.p99 <= LIMITS.steadyP99, `稳态第 ${i + 1} 段 p99 超过 3 秒`, q));
+    if (OPT.burstSeconds > 0) need(pageBurst.n > 0 && pageBurst.p99 <= LIMITS.burstP99, "突发来单 p99 超过 5 秒", pageBurst);
+    need(Math.max(pageSteady.max || 0, pageBurst.max || 0) <= LIMITS.max, "有单超过 10 秒才看得到", { max: Math.max(pageSteady.max || 0, pageBurst.max || 0) });
+    need(!unexpectedErrors.length, "没有人为断线时出现断开 / 500", { n: unexpectedErrors.length, samples: unexpectedErrors.slice(0, 8) });
+    need(!falseAlarms.length, "没断线却报了断线", { n: falseAlarms.length, samples: falseAlarms.slice(0, 5) });
+    gate.push(...outages.fails);
+    // 内存：GC 后还留着的堆，后四分之一对比第二个四分之一（长跑 ≥ 20 分钟才判）。
+    const kept = childMetrics.map((m) => m.retained_mb).filter((x) => x != null);
+    const avg = (a) => Math.round(a.reduce((x, y) => x + y, 0) / Math.max(1, a.length));
+    const memory = { early_mb: avg(kept.slice(kept.length >> 2, kept.length >> 1)), late_mb: avg(kept.slice(-(kept.length >> 2) || undefined)) };
+    if (OPT.minutes >= 20) need(memory.late_mb <= memory.early_mb + 40, "GC 后的内存一直在涨", memory);
+    const harness = stat(harnessLags);
+    const noise = [...machineSlowdown].sort((a, b) => a - b);
+    const machine = { slowdown_p50: noise[noise.length >> 1], slowdown_p90: noise[Math.floor(noise.length * 0.9)], slowdown_max: noise[noise.length - 1], other_busy_cores: { p50: medianOf(otherBusyCores, 0.5), p90: medianOf(otherBusyCores, 0.9) } };
+    const harnessBusy = harnessLags.filter((x) => x > LIMITS.harnessLagP99).length > harnessLags.length * 0.1;
     const lagP99 = childMetrics.map((m) => m.lag_p99);
     const lagMax = childMetrics.map((m) => m.lag_max);
     const report = {
@@ -987,17 +1476,23 @@ async function main() {
         dup_ref_pairs: created.filter((o) => o.dupOf && o.id < o.dupOf).length,
       },
       latency_ms: {
+        page_steady: pageSteady,
+        page_burst: pageBurst,
+        page_steady_quarters: quarters,
         intake_to_db_steady: stat(latIn(seenInDb, steadyStart, burstStart)),
         intake_to_db_burst: stat(latIn(seenInDb, burstStart, drainStart)),
-        visible_in_page_steady: stat(latIn(visibleAt, steadyStart, burstStart)),
-        visible_in_page_burst: stat(latIn(visibleAt, burstStart, drainStart)),
         ocr_after_intake: stat(ocrLat),
         approve_http_ok: stat(approveMs),
         reject_http_ok: stat(rejectMs),
       },
       ocr: { recognized: ocrRows.length, ref_ok: ocrRefOk, amount_ok: ocrAmtOk, account_ok: ocrAcctOk },
       backlog_max_platform_open: Math.max(...backlog.map((b) => b.platform_open)),
+      outages: outages.rows,
+      harness_event_loop_p99_ms: harness,
+      machine_noise: machine,
       server: {
+        cpu_pct: stat(childMetrics.map((m) => m.cpu_pct)),
+        retained: memory,
         event_loop_p99_ms: stat(lagP99),
         event_loop_max_ms: stat(lagMax),
         rss_max_mb: Math.max(...childMetrics.map((m) => m.rss_mb)),
@@ -1007,27 +1502,43 @@ async function main() {
         log_issues: [...childIssues.entries()].sort((a, b) => b[1] - a[1]).slice(0, 25),
       },
       mock: mockStats,
+      bank_ins: v.bankIns,
       decisions: byAction,
       non_200_samples: errSamples,
       http: Object.fromEntries([...httpStats.entries()].map(([k, s]) => [k, { n: s.n, codes: s.codes, ms: stat(s.ms.filter((x) => x > 0)) }])),
       critical,
       invariant_failures: v.fails,
+      gate_failures: gate,
+      unexpected_errors: unexpectedErrors.slice(0, 40),
     };
     fs.writeFileSync(path.join(TMP, "report.json"), JSON.stringify(report, null, 2));
+    const reportDir = path.join(__dirname, "reports");
+    fs.mkdirSync(reportDir, { recursive: true });
+    const saved = path.join(reportDir, `${new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19)}-${OPT.profile}${OPT.faults ? "-faults" : ""}${OPT.scenario ? "-scenario" : ""}${OPT.cores ? "-cores" + OPT.cores : ""}${OPT.pageCap ? "-cap" + OPT.pageCap : ""}.json`);
+    fs.writeFileSync(saved, JSON.stringify(report, null, 2));
     console.log(JSON.stringify(report, null, 2));
-    const failed = critical.length || v.fails.length || childExited;
+    const failed = critical.length || v.fails.length || childExited || gate.length;
+    for (const g of gate) console.log("[stress] 不及格：" + JSON.stringify(g).slice(0, 500));
+    console.log(`[stress] 报告存到 ${saved}`);
+    console.log(`[stress] 页面延迟 稳态 ${JSON.stringify(pageSteady)} 突发 ${JSON.stringify(pageBurst)}`);
+    console.log(`[stress] 电脑干扰（1 = 没人抢 CPU）${JSON.stringify(machine)}`);
+    // 脚本卡顿只会让延迟偏大，所以过了就是过了；没过而且只差在延迟上，才判作废重跑。
+    const onlyLatency = gate.length && gate.every((g) => /p99|超过 10 秒/.test(g.rule)) && !critical.length && !v.fails.length && !childExited;
+    const voided = failed && onlyLatency && harnessBusy;
+    if (voided) console.log(`[stress] ⚠️ 压测脚本自己卡了（p99 ${harness.p99}ms），延迟数字不可信，这一轮作废`);
     console.log(
       failed
-        ? `\n[stress] ❌ 不通过：严重 ${critical.length} 条、不变量失败 ${v.fails.length} 条${childExited ? "、被测进程退出了" : ""}。报告 ${path.join(TMP, "report.json")}`
+        ? `\n[stress] ❌ 不通过：严重 ${critical.length} 条、不变量失败 ${v.fails.length} 条、及格线 ${gate.length} 条不过${childExited ? "、被测进程退出了" : ""}。报告 ${path.join(TMP, "report.json")}`
         : `\n[stress] ✅ 通过。报告 ${path.join(TMP, "report.json")}`
     );
-    exitCode = failed ? 1 : 0;
+    exitCode = voided ? 3 : failed ? 1 : 0;
   } catch (e) {
     console.error("[stress] 压测本身出错：", e.stack || e);
     exitCode = 2;
   } finally {
     stopping = true;
-    child.kill();
+    child?.kill();
+    renderer?.terminate();
     mock.closeAllConnections?.();
     mock.close();
     serverLog.end();

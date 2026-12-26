@@ -15,6 +15,8 @@ const { stateDir } = require("./paths");
 //   生产在 Node >= 22 上主库走 node:sqlite，这里走 better-sqlite3。
 //   两个不同的 SQLite 库拷贝操作两个不同的文件，互不干扰。
 //   绝不要把它指向 trader.db。
+const TOUCH_EVERY_MS = 60 * 1000;
+
 class SqliteSessionStore extends Store {
   constructor(file) {
     super();
@@ -37,9 +39,12 @@ class SqliteSessionStore extends Store {
     this._reap = this.db.prepare("DELETE FROM sessions WHERE expires <= ?");
     this._reap.run(Date.now());
     // unref：不让这个定时器成为进程退出的阻碍
+    this._touchedAt = new Map(); // sid → 上次真的写库的时刻
     this._timer = setInterval(() => {
       try {
         this._reap.run(Date.now());
+        const old = Date.now() - TOUCH_EVERY_MS;
+        for (const [sid, at] of this._touchedAt) if (at < old) this._touchedAt.delete(sid);
       } catch (_) {}
     }, 15 * 60 * 1000);
     this._timer.unref();
@@ -78,8 +83,13 @@ class SqliteSessionStore extends Store {
 
   // 实现 touch 后 express-session 会走 touch 而不是 set，
   // 配合 resave:false 显著减少写入（前端有 6s 轮询）。
+  // 顺延过期时间每分钟写一次就够（2026-12-26 高峰压测：15 个员工每秒上百个请求，每个都写一次库占了主线程一成）。
+  // 会话内容改了走的是 set，不受影响；最坏只是 12 小时的有效期少算不到 1 分钟。
   touch(sid, sess, cb) {
+    const now = Date.now();
+    if (now - (this._touchedAt.get(sid) || 0) < TOUCH_EVERY_MS) return cb(null);
     try {
+      this._touchedAt.set(sid, now);
       this._set.run(sid, JSON.stringify(sess), this._expiresAt(sess));
       cb(null);
     } catch (error) {
@@ -89,6 +99,7 @@ class SqliteSessionStore extends Store {
 
   destroy(sid, cb) {
     try {
+      this._touchedAt.delete(sid);
       this._del.run(sid);
       cb(null);
     } catch (error) {

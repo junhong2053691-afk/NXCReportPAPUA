@@ -1,6 +1,7 @@
-const { runSync, runPendingIntake } = require("./services/sync");
+const { runSync, runPendingIntake, catchUpCompleted } = require("./services/sync");
 const { getDb } = require("./db/init");
 const { listEnabledCompanies } = require("./lib/companies");
+const { intakeStarted, intakeApiOptions, intakeSucceeded, intakeFailed, resetIntakeHealth } = require("./lib/intakeHealth");
 
 // Per-company independent loops. Each company has its own fast lane (near real-time
 // today data + stats) and slow lane (full user import + reconcile/prune). Companies
@@ -12,8 +13,12 @@ const timers = new Set();
 const started = new Set();
 let stopped = false;
 
+// 返回 wake()：正歇着就马上跑下一轮（正在跑的不打断）。
 function scheduleLoop(fn, intervalMs, delayMsFn = null) {
+  let timer = null;
   const run = async () => {
+    timers.delete(timer);
+    timer = null;
     if (stopped) return;
     try {
       await fn();
@@ -22,12 +27,18 @@ function scheduleLoop(fn, intervalMs, delayMsFn = null) {
     } finally {
       if (!stopped) {
         const delay = typeof delayMsFn === "function" ? delayMsFn() : intervalMs;
-        const t = setTimeout(run, Math.max(intervalMs, Number(delay || intervalMs)));
-        timers.add(t);
+        timer = setTimeout(run, Math.max(intervalMs, Number(delay || intervalMs)));
+        timers.add(timer);
       }
     }
   };
   run();
+  return () => {
+    if (!timer || stopped) return;
+    clearTimeout(timer);
+    timers.delete(timer);
+    run();
+  };
 }
 
 function isTransientNetworkError(e) {
@@ -65,13 +76,36 @@ function startScheduler(cfg) {
       if (!state || !state.until) return intervalMs;
       return Math.max(intervalMs, state.until - Date.now());
     };
+    let wakeFast = () => {};
+    // 接单线：节奏全在 lib/intakeHealth.js。接回来时补拉断线期间已在盘方审完的单，并把还在断网退避里的快线叫醒。
+    let intakeDelay = 0;
+    const runIntake = async () => {
+      const t0 = Date.now();
+      try {
+        const res = await runPendingIntake({ companyId, api: intakeApiOptions(companyId) });
+        intakeDelay = 0;
+        if (!res) return resetIntakeHealth(companyId); // 直连关着：没有接单线，页面不该报断线
+        const brokenSince = intakeSucceeded(companyId, { tookMs: Date.now() - t0 });
+        if (brokenSince) {
+          catchUpCompleted({ companyId, sinceMs: brokenSince, api: { timeoutMs: 10000 } }).catch((e) =>
+            console.warn("[intake]", companyId, "补拉已完成的单失败，等快线补：", e.message)
+          );
+          const fast = backoff.get(keyOf("fast"));
+          if (fast && !fast.denied) {
+            backoff.delete(keyOf("fast"));
+            wakeFast();
+          }
+        }
+      } catch (e) {
+        intakeDelay = intakeFailed(companyId, e);
+      }
+    };
     const runLane = async (lane) => {
       const key = keyOf(lane);
       const state = backoff.get(key);
       if (state && state.until > Date.now()) return;
       try {
-        if (lane === "intake") await runPendingIntake({ companyId });
-        else await runSync({ quick: true, lane, companyId });
+        await runSync({ quick: true, lane, companyId });
         if (state) {
           backoff.delete(key);
           console.log("[scheduler]", companyId, lane, "backoff cleared");
@@ -83,16 +117,13 @@ function startScheduler(cfg) {
           console.error("[scheduler:" + lane + "]", companyId, e.message);
           return;
         }
-        // 接单线断网时只歇几秒：apiCall 自己已经重试过，再歇一分钟就等于这一分钟的来单全看不见。
-        const netBase = lane === "intake" ? Math.max(intakeSec, 5) : networkBackoffSec;
-        const netMax = lane === "intake" ? 60 : networkBackoffMaxSec;
-        const base = denied ? accessDeniedBackoffSec : netBase;
-        const max = denied ? accessDeniedBackoffMaxSec : netMax;
+        const base = denied ? accessDeniedBackoffSec : networkBackoffSec;
+        const max = denied ? accessDeniedBackoffMaxSec : networkBackoffMaxSec;
         const prev = backoff.get(key) || { failures: 0, loggedAt: 0 };
         const failures = prev.failures + 1;
         const delaySec = Math.min(max, base * Math.pow(2, Math.min(failures - 1, 4)));
         const until = Date.now() + delaySec * 1000;
-        backoff.set(key, { failures, until, loggedAt: Date.now() });
+        backoff.set(key, { failures, until, denied, loggedAt: Date.now() });
         console.warn(
           "[scheduler]",
           companyId,
@@ -106,9 +137,10 @@ function startScheduler(cfg) {
     // Access-denied errors are already logged once (with recovery tracking) inside runSync,
     // so we stay silent here to avoid flooding the console every tick during an outage.
     // Fast lane: today tx + tail users + integrity + stats.
-    scheduleLoop(() => runLane("fast"), fastSec * 1000, () => nextDelay("fast", fastSec * 1000));
+    wakeFast = scheduleLoop(() => runLane("fast"), fastSec * 1000, () => nextDelay("fast", fastSec * 1000));
     // 接单线：只拉盘方 PENDING 单进接单区（直连关着时不发请求），不和快线 / 慢线排队。
-    scheduleLoop(() => runLane("intake"), intakeSec * 1000, () => nextDelay("intake", intakeSec * 1000));
+    intakeStarted(companyId);
+    scheduleLoop(runIntake, intakeSec * 1000, () => intakeDelay || intakeSec * 1000);
     // Slow lane: rotating full user import + reconcile/prune. Staggered start.
     const slowDelay = setTimeout(() => {
       scheduleLoop(() => runLane("slow"), slowSec * 1000, () => nextDelay("slow", slowSec * 1000));

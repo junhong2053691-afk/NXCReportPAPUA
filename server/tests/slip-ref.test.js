@@ -9,6 +9,9 @@ const {
   normalizeSlipRef,
   slipRefProblem,
   savePendingSlipRef,
+  findSlipRefConflict,
+  claimForPending,
+  withPendingSlipRefFlags,
   resolveLedgerSlipRef,
   restoreSlipRefConflict,
 } = require("../lib/slipRef");
@@ -269,4 +272,38 @@ test("从最近删除恢复：REF 已被别的单用掉 → 冲突", () => {
   assert.equal(restoreSlipRefConflict(db, deleted)?.tx_id, "D2");
   assert.equal(restoreSlipRefConflict(db, { ...deleted, slip_ref: "" }), null);
   assert.equal(restoreSlipRefConflict(db, { ...deleted, tx_id: "D2" }), null);
+});
+
+// 列表一次查完全部 REF，审批仍逐张查：两边必须给出同一个答案，否则页面说能审、点了却被拦。
+test("接单区列表批量查 REF 的结果，和审批用的逐张查询一模一样（随机数据）", () => {
+  let seed = 7;
+  const pick = (list) => list[Math.floor(((seed = (seed * 48271) % 2147483647) / 2147483647) * list.length)];
+  const seen = { used: 0, clean: 0, duplicate: 0, amount: 0, none: 0 };
+  for (let round = 0; round < 60; round++) {
+    const { db, bank, betaBank } = setup();
+    const refs = ["", "1111", "2222", "3333", "4444", "55-55", "ab 66"];
+    const stored = ["", "1111", "2222", "3333", "4444", "5555", "AB66", "9999"];
+    for (let i = 0; i < 14; i++) {
+      pending(db, "T" + i, { type: pick(["DEPOSIT", "DEPOSIT", "DEPOSIT", "WITHDRAW"]), ref: pick(refs), amount: pick([100, 200]), company: pick(["alpha", "alpha", "alpha", "beta"]) });
+    }
+    const add = db.prepare("INSERT INTO bank_ledger (company_id, bank_account_id, bank_acc, entry_time, status, amount_in, tx_id, slip_ref) VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
+    for (let i = 0; i < 20; i++) {
+      const company = pick(["alpha", "alpha", "alpha", "beta"]);
+      add.run(company, pick([0, 1, 1, 1]) ? (company === "beta" ? betaBank : bank) : 0, "ACC", "2026-11-23 1" + (i % 10) + ":00:00", pick(round % 2 ? ["unclaim", "unclaim", " Unclaim", "withdraw"] : ["deposit", " Deposit ", "unclaim", "withdraw"]), pick([0, 100, 200, 200.004]), pick(["", "", "", "T1", "T2", "T3"]), pick(stored));
+    }
+    const rows = db.prepare("SELECT * FROM bank_tx_pending WHERE company_id = 'alpha' ORDER BY id").all();
+    for (const row of withPendingSlipRefFlags(db, "alpha", rows)) {
+      const deposit = row.tx_type === "DEPOSIT" && row.slip_ref;
+      const hit = deposit ? findSlipRefConflict(db, "alpha", row.slip_ref, { excludeTxId: row.tx_id }) : null;
+      assert.equal(row.slip_ref_used_tx, hit ? String(hit.tx_id || "#" + hit.id) : "");
+      const found = deposit && !hit ? claimForPending(db, "alpha", row, row.slip_ref) : null;
+      const want = found && {
+        ledger_id: found.ledger.id, bank_account_id: found.ledger.bank_account_id, bank_acc: found.ledger.bank_acc,
+        amount: found.ledger.amount_in, entry_time: found.ledger.entry_time, problem: found.problem,
+      };
+      assert.deepEqual(row.slip_claim, want);
+      seen[hit ? "used" : !found ? "none" : found.problem || "clean"]++;
+    }
+  }
+  for (const [kind, n] of Object.entries(seen)) assert.ok(n > 5, kind + " 没测到几次：" + n);
 });

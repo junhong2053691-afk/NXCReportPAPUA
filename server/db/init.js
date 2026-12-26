@@ -214,6 +214,13 @@ function migrate(database) {
   } catch (e) {
     console.warn("[db] companies transfer_fee column:", e.message);
   }
+  // 进账自动配对审批（docs/adr/0002）：默认关；auto_claim_limit = 单笔金额上限，超过的照旧人工，0 = 不限。
+  try {
+    ensureColumn(database, "companies", "auto_claim", "INTEGER NOT NULL DEFAULT 0");
+    ensureColumn(database, "companies", "auto_claim_limit", "REAL NOT NULL DEFAULT 0");
+  } catch (e) {
+    console.warn("[db] companies auto_claim columns:", e.message);
+  }
   ensureIndex(database, "idx_customers_company_id", "CREATE INDEX idx_customers_company_id ON customers(company_id)");
   ensureIndex(
     database,
@@ -396,6 +403,36 @@ function migrate(database) {
   } catch (e) {
     console.warn("[db] bank_ledger slip_ref:", e.message);
   }
+  // 进账登记（lib/bankIns.js，CONTEXT.md「进账登记」）：登记的 unclaim 被认领后就地转成 deposit，
+  // claim_entry_time 记原来的到账时间；空 = 不是配对来的。删掉那条 deposit 时靠它变回 unclaim。
+  // 未认领名单的索引只收 unclaim 行（部分索引）：普通的 (company_id, status) 索引会被 SQLite 挑去跑别的
+  // 按公司查的 SQL，下面 idx_ledger_fee_of 就出过这种事。
+  try {
+    ensureColumn(database, "bank_ledger", "claim_entry_time", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn(database, "bank_ledger_deleted", "claim_entry_time", "TEXT NOT NULL DEFAULT ''");
+    ensureIndex(
+      database,
+      "idx_ledger_unclaim",
+      "CREATE INDEX idx_ledger_unclaim ON bank_ledger(company_id, entry_time) WHERE status = 'unclaim'"
+    );
+  } catch (e) {
+    console.warn("[db] bank_ledger claim_entry_time:", e.message);
+  }
+  // 钱包进账（Wantok Wallet，CONTEXT.md「钱包进账」）：bank_in_kind = 'wallet'；认领后 payer_ref 记顾客单据上的长码。
+  // 长码查重走部分索引：只收有值的行，不影响别的查询挑索引。
+  try {
+    for (const table of ["bank_ledger", "bank_ledger_deleted"]) {
+      ensureColumn(database, table, "bank_in_kind", "TEXT NOT NULL DEFAULT ''");
+      ensureColumn(database, table, "payer_ref", "TEXT NOT NULL DEFAULT ''");
+    }
+    ensureIndex(
+      database,
+      "idx_ledger_payer_ref",
+      "CREATE INDEX idx_ledger_payer_ref ON bank_ledger(company_id, payer_ref) WHERE payer_ref <> ''"
+    );
+  } catch (e) {
+    console.warn("[db] bank_ledger wallet columns:", e.message);
+  }
   // 按「公司 + 平台单号」找流水（接单区每张提现的已付、拆分汇总、审批查重）。没有这条复合索引时 SQLite
   // 会挑 idx_ledger_fee_of(company_id, …) 只按公司前缀走，等于每张单都扫一遍本公司全部流水——
   // 2026-12-09 极限压测：积压 600 多张、流水才 4000 行，接单区列表就把事件循环卡到 0.8 秒，流水越积越慢。
@@ -522,6 +559,12 @@ function migrate(database) {
     ]) {
       ensureColumn(database, "bank_tx_pending", col, def);
     }
+    // 进账自动配对（services/autoClaim.js）：员工删过这张单的入账就不再自动审批（blocked = 1）；
+    // 自动审批重试 3 次都失败的原因（有值 = 停手，交给人）。
+    ensureColumn(database, "bank_tx_pending", "auto_claim_blocked", "INTEGER NOT NULL DEFAULT 0");
+    ensureColumn(database, "bank_tx_pending", "auto_claim_error", "TEXT NOT NULL DEFAULT ''");
+    // 正在回写盘方的审批占着什么（lib/approvalHolds.js）；有结果就清空，重启时还留着的就是没落定的。
+    ensureColumn(database, "bank_tx_pending", "approval_hold", "TEXT NOT NULL DEFAULT ''");
     // 加列之前进队的单：transactions 里有同一张（已完成的）就借它的地址；待审单下一轮同步时补上。
     // 单独 try：补不上只是缺几张缩略图，不能连累同一个 try 里后面的迁移。
     try {
@@ -792,6 +835,24 @@ function applyDbPragmas(conn) {
   }
 }
 
+// 同一条 SQL 只编译一次（2026-12-26 高峰压测：每个请求现编译 SQL 占了主线程 14%）。
+// 全项目的语句都是用完就完的 get / all / run，没有 iterate / pluck / raw 这类会留状态的用法，所以可以放心共用；
+// **以后要用那几种，别从 getDb() 拿语句**（stmt-cache.test.js 守着）。
+// 迁移跑完才套上：启动时还在改表结构。拼出来的 SQL（IN (?,?,…)）很多种，按最近使用只留 STATEMENTS_KEPT 条。
+const STATEMENTS_KEPT = 500;
+function cacheStatements(conn) {
+  const prepare = conn.prepare.bind(conn);
+  const kept = new Map();
+  conn.prepare = (sql) => {
+    let stmt = kept.get(sql);
+    if (stmt) kept.delete(sql);
+    else stmt = prepare(sql);
+    kept.set(sql, stmt); // 挪到最后 = 最近用过
+    if (kept.size > STATEMENTS_KEPT) kept.delete(kept.keys().next().value);
+    return stmt;
+  };
+}
+
 function getDb() {
   if (!db) {
     fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
@@ -801,6 +862,7 @@ function getDb() {
     bootstrapLocale(conn);
     migrate(conn);
     ensurePromoColumns(conn);
+    cacheStatements(conn);
     db = conn;
   }
   return db;

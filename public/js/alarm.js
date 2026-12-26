@@ -11,6 +11,8 @@
 //                (continuous, audio.loop) until somebody presses OK. This is the
 //                only alarm allowed to loop; the user asked for it explicitly.
 //   balance   -- bank balance over its limit: play at once, repeat every 10 min.
+//   connection -- the trade page lost our server or the platform feed (2026-12-26):
+//                play at once, repeat every 10 min. Does not loop.
 // Acknowledging any of them silences it for SNOOZE_MS.
 //
 // State lives in localStorage keyed by scope, so a page refresh neither
@@ -29,6 +31,7 @@ const ALARM_PRESETS = {
   pending: { firstDelayMs: 0, repeatMs: REPEAT_MS, snoozeMs: SNOOZE_MS, continuous: false },
   reconcile: { firstDelayMs: 0, repeatMs: REPEAT_MS, snoozeMs: SNOOZE_MS, continuous: true },
   balance: { firstDelayMs: 0, repeatMs: REPEAT_MS, snoozeMs: SNOOZE_MS, continuous: false },
+  connection: { firstDelayMs: 0, repeatMs: REPEAT_MS, snoozeMs: SNOOZE_MS, continuous: false },
 };
 
 function memoryStorage() {

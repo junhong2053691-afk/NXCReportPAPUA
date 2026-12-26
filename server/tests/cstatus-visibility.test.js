@@ -38,8 +38,9 @@ test("页面接入：body.no-cstatus 收起各入口，抽屉按钮桌面也出�
   assert.match(channels, /BC\.usesCStatus\(cStatusOptions\)/);
   assert.match(channels, /#drain-mode option\[value="company"\]/);
 
-  // 报表里的 C STATUS 面板常驻隐藏，按钮不再只在 ≤700 出现。
-  assert.match(css, /^\.bk-report-grid > \.sheet-cstatus-panel \{ display: none !important; \}/m);
+  // C STATUS 只在抽屉里（2026-12-27 今日报表拿掉后页面上没有第二份），按钮不再只在 ≤700 出现。
+  assert.doesNotMatch(html, /id="sheet-cstatus-rows"/);
+  assert.match(html, /id="cstatus-drawer-rows"/);
   assert.doesNotMatch(css, /^\.cstatus-drawer-btn \{ display: none; \}/m);
   assert.match(css, /body\.no-cstatus \.cstatus-drawer-btn \{ display: none; \}/);
   for (const sel of ["#trf-cstatus-group", "#trf-cstatus-note", ".pend-split-helper-label", ".pend-split-add", ".sheet-table .col-cstatus"]) {

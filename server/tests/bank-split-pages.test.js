@@ -72,7 +72,7 @@ test("换公司时接单区清空，不把上一家的行留成「已被他人�
 
 test("封禁中按月查看：接口带最近一次封禁时间，当月口径含已归档、按悉尼日期分月", () => {
   const routes = read("server", "routes", "banks.js");
-  const list = routes.slice(routes.indexOf('router.get("/", (req, res) => {'), routes.indexOf('router.get("/summary"'));
+  const list = routes.slice(routes.indexOf('router.get("/", (req, res, next) => {'), routes.indexOf('router.get("/summary"'));
   assert.match(list, /MAX\(created_at\) AS at FROM bank_account_events[\s\S]{0,80}event = 'banned'/);
   assert.match(list, /company_id = \?/, "封禁事件也要按公司隔离");
   assert.match(list, /banned_at:/);
@@ -115,8 +115,9 @@ function pageSlice(route, nextRoute) {
   return index.slice(index.indexOf(`"${route}": pageLayout(`), index.indexOf(`"${nextRoute}": pageLayout(`));
 }
 
-// 2026-11-23 接单区挪到工具栏下面、渠道列表与今日报表之前（用户：「接单区太小」，来单要一进页面就看到）。
-test("交易页顺序：工具栏 → 接单区 → 顶部（渠道列表 | 今日报表）→ 对平告警；没有流水表、没有 KPI 卡片", () => {
+// 2026-11-23 接单区挪到工具栏下面、渠道列表之前（用户：「接单区太小」，来单要一进页面就看到）。
+// 2026-12-27 今日报表拿掉，右栏换成常驻的进账登记池；原来的「进账登记」按钮和弹窗也拿掉。
+test("交易页顺序：工具栏 → 接单区 → 顶部（渠道列表 | 进账登记池）→ 对平告警；没有流水表、没有 KPI 卡片", () => {
   const page = pageSlice("/bank-ledger.html", "/bank-transactions.html");
   assert.match(page, /<h1>交易<\/h1>/);
   assert.match(page, /class="sheet-app bkv2" data-view="workspace"/);
@@ -125,7 +126,7 @@ test("交易页顺序：工具栏 → 接单区 → 顶部（渠道列表 | 今�
   assert.doesNotMatch(page, /bk-kpis|id="sum-(balance|in|out|help)"/);
   assert.match(ledger, /<div class="bk-banklist-total"[^`]*<span>TOTAL BALANCE<\/span><strong translate="no">\$\{fmt\(totalBalance\(\)\)\}<\/strong><\/div>/);
   assert.match(ledger, /function totalBalance\(\) \{\s*return BC\.totalBalance\(bankRows, dailyReport\);/);
-  const order = ['class="bk-toolbar"', 'id="bk-intake"', 'class="bk-top"', 'id="bk-banklist"', 'id="sheet-upper-wrap"', 'id="reconcile-alert"']
+  const order = ['class="bk-toolbar"', 'id="bk-intake"', 'class="bk-top"', 'id="bk-banklist"', 'id="bk-pool"', 'id="reconcile-alert"']
     .map((k) => page.indexOf(k));
   order.forEach((pos, i) => assert.ok(pos > 0 && (i === 0 || pos > order[i - 1]), `第 ${i + 1} 块位置不对`));
   assert.doesNotMatch(page, /id="sheet-grid"|id="sheet-bank-filter"|id="deleted-ledger-modal"/, "流水表、渠道筛选、最近删除都在交易记录页");
@@ -164,9 +165,25 @@ test("当日流水的银行列表一直展开：没有折叠按钮、没有折�
   assert.match(ledger, /localStorage\.removeItem\("bk-banklist-collapsed"\)/);
 });
 
-test("接单区与今日报表不折叠：没有折叠按钮、没有折叠状态", () => {
-  assert.doesNotMatch(index, /bk-intake-toggle/);
-  assert.doesNotMatch(index, /sheet-collapse-btn|bk-report-wrap collapsed/, "今日报表一直展开");
+test("进账登记池常驻在交易页：表单和未认领名单都在，没有弹窗、没有打开它的按钮；今日报表不再画", () => {
+  const page = pageSlice("/bank-ledger.html", "/bank-transactions.html");
+  const pool = page.slice(page.indexOf('id="bk-pool"'), page.indexOf('id="reconcile-alert"'));
+  for (const id of ["bank-in-bank", "bank-in-date", "bank-in-time", "bank-in-rows", "bank-in-submit", "bank-in-list", "bank-in-search", "bank-in-auto", "cstatus-drawer-btn"]) {
+    assert.match(pool, new RegExp(`id="${id}"`), `登记池缺 #${id}`);
+  }
+  assert.doesNotMatch(page, /bank-in-modal|id="bank-in-btn"|今日报表|sheet-report/);
+  assert.doesNotMatch(ledger, /renderReportPanel|winLoseRowHtml/);
+  // 余额、TOTAL BALANCE、对平告警仍靠日报接口。
+  assert.match(ledger, /function loadDailyReport\(/);
+  const bankIns = read("public", "js", "bank-ins.js");
+  // 别人登记 / 系统认领后名单跟着接单区刷新；换公司时填了一半的一律作废。
+  assert.match(ledger, /BankIns\?\.syncList\(tx\.unclaimed_sig\)/);
+  assert.match(bankIns, /"company-changed"[\s\S]*companyEpoch \+= 1;[\s\S]*resetRows\(\);/);
+  assert.match(bankIns, /if \(epoch !== companyEpoch\) return;/);
+});
+
+test("接单区不折叠：没有折叠按钮、没有折叠状态", () => {
+  assert.doesNotMatch(index, /bk-intake-toggle|sheet-collapse-btn/);
   assert.doesNotMatch(ledger, /applyUpperCollapsed/);
   assert.doesNotMatch(ledger, /setIntakeCollapsed|INTAKE_COLLAPSED_KEY/);
 });

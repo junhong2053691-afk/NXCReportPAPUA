@@ -6,6 +6,7 @@
 //   2. 单据图地址 https://cdn.stress.test/... 改去本机假盘方取（pendingReceipt 刻意不认内网地址，
 //      压测时不能为它开口子，所以在 fetch 这一层换地址）；
 //   3. 每 2 秒往 stdout 打一行 STRESS_METRIC（事件循环延迟、内存），给 run.js 统计。
+//   4. STRESS_CPU_PROF=<文件>：收到 IPC 消息 prof-start / prof-stop 时采一段主线程 CPU profile（Windows 上 kill 不会留下 --cpu-prof 的文件）。
 // 环境变量 TRADER_DB / TRADER_CONFIG / TRADER_STATE_DIR / TRADER_BACKUP_DIR 由 run.js 指向临时目录。
 
 const path = require("path");
@@ -34,6 +35,8 @@ globalThis.fetch = (url, opts) => {
   return realFetch(url, opts);
 };
 
+process.on("disconnect", () => process.exit(0)); // 压测脚本没了，别留下没人管的服务占着端口
+
 const lag = monitorEventLoopDelay({ resolution: 10 });
 lag.enable();
 // 有 --expose-gc 时每 30 秒做一次完整 GC，记下 GC 后还留着的堆：分清「真泄漏」和「V8 懒得回收」。
@@ -44,8 +47,14 @@ if (typeof global.gc === "function") {
     retainedMb = Math.round(process.memoryUsage().heapUsed / 1048576);
   }, 30000).unref();
 }
+let lastCpu = process.cpuUsage();
+let lastCpuAt = Date.now();
 setInterval(() => {
   const mem = process.memoryUsage();
+  const cpu = process.cpuUsage(lastCpu);
+  const cpuPct = Math.round((cpu.user + cpu.system) / 10 / Math.max(1, Date.now() - lastCpuAt));
+  lastCpu = process.cpuUsage();
+  lastCpuAt = Date.now();
   const ms = (ns) => Math.round(ns / 1e5) / 10;
   console.log(
     "STRESS_METRIC " +
@@ -59,10 +68,23 @@ setInterval(() => {
         ext_mb: Math.round(mem.external / 1048576),
         ab_mb: Math.round(mem.arrayBuffers / 1048576),
         retained_mb: retainedMb,
+        cpu_pct: cpuPct, // 100 = 占满一个核（含 OCR worker 线程）
       })
   );
   lag.reset();
 }, 2000).unref();
+
+if (process.env.STRESS_CPU_PROF) {
+  const inspector = new (require("inspector").Session)();
+  inspector.connect();
+  process.on("message", (msg) => {
+    if (msg === "prof-start") inspector.post("Profiler.enable", () => inspector.post("Profiler.start"));
+    if (msg === "prof-stop")
+      inspector.post("Profiler.stop", (err, r) => {
+        if (!err) require("fs").writeFileSync(process.env.STRESS_CPU_PROF, JSON.stringify(r.profile));
+      });
+  });
+}
 
 process.on("unhandledRejection", (e) => console.error("STRESS_FATAL unhandledRejection", e?.stack || e));
 process.on("uncaughtException", (e) => {

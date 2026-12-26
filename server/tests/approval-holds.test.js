@@ -21,7 +21,7 @@ const express = require("express");
 const { getDb } = require("../db/init");
 const banksRouter = require("../routes/banks");
 const { resetPlatformPendingState } = require("../lib/platformPending");
-const { placeHold, heldCentsForBank, refHeldBy, clearHolds } = require("../lib/approvalHolds");
+const { ORPHAN_SETTLE_MS, placeHold, heldCentsForBank, refHeldBy, restoreHolds, releaseIfStillOpen, clearHolds } = require("../lib/approvalHolds");
 
 const API_URL = "https://platform.example.test/api/v1/index.php";
 let server;
@@ -185,6 +185,106 @@ test("同户口两张提现同时审批（各自够付、加起来不够）：�
   assert.equal(pendingRow("W-B").platform_status, "PENDING");
   assert.equal(ledgerCount("W-A"), 1);
   assert.equal(ledgerCount("W-B"), 0);
+});
+
+// ---- 悬着的占位（2026-12-26 压测强杀场景：同一张单据在盘方给两张单都上了分）--------------------
+const savedHold = (txId) => pendingRow(txId).approval_hold;
+// 盘方收到标完成、回包永远不来；然后「进程没了」：内存占位清空，重启时从库里读回来。
+async function crashDuring(start) {
+  const before = platformCalls.length;
+  platformHandler = () => new Promise(() => {});
+  start().catch(() => {});
+  await waitFor(() => platformCalls.length > before);
+  clearHolds();
+  resetPlatformPendingState();
+  platformHandler = () => ok({});
+  return restoreHolds(db());
+}
+
+test("审批途中服务被强杀：重启后这个 REF 仍然占着，另一张同单据的单去不了盘方；补入账后才放", async () => {
+  addPending("K-A", { amount: 40 });
+  addPending("K-B", { amount: 40 });
+  const body = { mode: "bank", bank_account_id: bankId, slip_ref: "2670022948694321" };
+  assert.equal(await crashDuring(() => approveJson("K-A", body)), 1);
+  const calls = platformCalls.length;
+
+  const b = await approveJson("K-B", body);
+  assert.equal(b.status, 409, JSON.stringify(b.body));
+  assert.equal(b.body.code, "SLIP_REF_DUPLICATE");
+  assert.match(b.body.error, /已用在平台单 K-A 上，那张单提交到平台后还没入账/);
+  assert.equal(platformCalls.length, calls, "没有第二次上分");
+
+  // 盘方其实已经完成：K-A 自己照样能审，只写本地；占位跟着清掉，K-B 改撞流水里的 REF。
+  markCompleted("K-A");
+  const a = await approveJson("K-A", body);
+  assert.equal(a.status, 200, JSON.stringify(a.body));
+  assert.equal(platformCalls.length, calls, "不再回写盘方");
+  assert.equal(savedHold("K-A"), "");
+  assert.equal(refHeldBy("alpha", "2670022948694321"), "");
+  assert.equal((await approveJson("K-B", body)).body.code, "SLIP_REF_DUPLICATE");
+});
+
+test("提现审批途中被强杀：那笔钱重启后仍然占着", async () => {
+  addPending("K-W1", { type: "WITHDRAW", amount: 100 });
+  await crashDuring(() => approveWithdraw("K-W1"));
+  assert.ok(heldCentsForBank("alpha", bankId) >= 10000);
+  assert.equal(heldCentsForBank("alpha", bankId, "K-W1"), 0, "自己再审不算");
+  // 在本地离开待处理就放。
+  db().prepare("UPDATE bank_tx_pending SET state = 'skipped' WHERE tx_id = 'K-W1'").run();
+  assert.equal(heldCentsForBank("alpha", bankId), 0);
+  assert.equal(savedHold("K-W1"), "");
+});
+
+test("回写其实没生效：过了一分半盘方仍说待审就放；没到时间、或请求是更早发的都不放", async () => {
+  addPending("K-C", { amount: 40 });
+  const ref = "2670022948690001";
+  await crashDuring(() => approveJson("K-C", { mode: "bank", bank_account_id: bankId, slip_ref: ref }));
+  releaseIfStillOpen("alpha", ["K-C"], Date.now() + ORPHAN_SETTLE_MS - 5000);
+  assert.equal(refHeldBy("alpha", ref), "K-C");
+  releaseIfStillOpen("alpha", ["K-OTHER"], Date.now() + ORPHAN_SETTLE_MS + 1000);
+  assert.equal(refHeldBy("alpha", ref), "K-C");
+  releaseIfStillOpen("alpha", ["K-C"], Date.now() + ORPHAN_SETTLE_MS + 1000);
+  assert.equal(refHeldBy("alpha", ref), "");
+  assert.equal(savedHold("K-C"), "");
+  assert.equal(restoreHolds(db()), 0);
+});
+
+test("没重启也一样：盘方完成但本地没写成账、或查不到盘方结果，占位都不放", async () => {
+  addPending("K-D", { amount: 40 });
+  addPending("K-E", { amount: 40 });
+  const ref = "2670022948690002";
+  const body = { mode: "bank", bank_account_id: bankId, slip_ref: ref };
+  // 回写那一刻户口被封：盘方完成了，本地写账失败。
+  platformHandler = () => {
+    db().prepare("UPDATE bank_accounts SET lifecycle_status = 'banned' WHERE id = ?").run(bankId);
+    return ok({});
+  };
+  const d = await approveJson("K-D", body);
+  db().prepare("UPDATE bank_accounts SET lifecycle_status = 'active' WHERE id = ?").run(bankId);
+  assert.match(d.body.error, /平台已标记完成，但本地入账失败/);
+  assert.equal((await approveJson("K-E", body)).body.code, "SLIP_REF_DUPLICATE");
+  assert.equal((await approveJson("K-D", body)).status, 200);
+  assert.equal(savedHold("K-D"), "");
+
+  addPending("K-F", { amount: 40 });
+  const ref2 = "2670022948690003";
+  platformHandler = () => {
+    throw new TypeError("fetch failed");
+  };
+  const f = await approveJson("K-F", { ...body, slip_ref: ref2 });
+  assert.equal(f.status, 502, JSON.stringify(f.body));
+  assert.equal(refHeldBy("alpha", ref2), "K-F", "可能已经在盘方完成了");
+  // 再审一次、这次盘方明确说没处理：上一次的结果仍然不明，照旧占着。
+  platformHandler = (call) =>
+    call.module === "/transactions/update"
+      ? new Response(JSON.stringify({ status: "ERROR", data: { message: "System busy" } }), { status: 200 })
+      : ok({ transactions: [{ id: call.transactionId, status: "PENDING" }], totalPage: 1 });
+  assert.equal((await approveJson("K-F", { ...body, slip_ref: ref2 })).status, 502);
+  assert.equal(refHeldBy("alpha", ref2), "K-F");
+  platformHandler = () => ok({});
+  assert.equal((await approveJson("K-F", { ...body, slip_ref: ref2 })).status, 200);
+  assert.equal(refHeldBy("alpha", ref2), "");
+  assert.equal(savedHold("K-F"), "");
 });
 
 // 2026-12-10 用户定：直连开着时，盘方已完成（会员已上分 / 已出款）的单不许驳回 / 跳过——只记本地会留下「盘方有、账上没有」。

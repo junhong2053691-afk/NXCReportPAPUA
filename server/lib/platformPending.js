@@ -19,6 +19,7 @@
 const { apiCallOnce } = require("../services/platform");
 const { todayKey, shiftDateKey } = require("./dates");
 const { notifyPendingChanged } = require("./pendingEvents");
+const { cachedStmt } = require("./stmtCache");
 const { PENDING_FIELDS, appendAuditEvent, pendingRefs, pickFields, runAtomic, systemActor } = require("./auditLog");
 
 const PLATFORM_CLOSED = new Set(["REJECTED", "CANCELLED"]);
@@ -48,7 +49,7 @@ function httpError(message, status) {
 }
 
 function isWritebackEnabled(db, companyId) {
-  const row = db.prepare("SELECT platform_writeback FROM companies WHERE id = ?").get(companyId);
+  const row = cachedStmt(db, "SELECT platform_writeback FROM companies WHERE id = ?").get(companyId);
   return Boolean(row && Number(row.platform_writeback));
 }
 
@@ -221,7 +222,11 @@ async function completeOnPlatform(db, companyId, pending, actorName, opts = {}) 
     if (q.ok && PLATFORM_OPEN.has(q.status)) {
       throw httpError(`${why}。平台上这张单还没处理，本地没有入账，可以重试`, 502);
     }
-    throw httpError(`${why}，也查不到这张单在平台上的最新状态。本地没有入账；稍后重试即可，盘方不会重复处理同一张单`, 502);
+    // platformUnknown：可能已经在盘方完成了，占位先别放（lib/approvalHolds.js）。
+    throw Object.assign(
+      httpError(`${why}，也查不到这张单在平台上的最新状态。本地没有入账；稍后重试即可，盘方不会重复处理同一张单`, 502),
+      { platformUnknown: true }
+    );
   } finally {
     inflight.delete(key);
   }

@@ -13,6 +13,10 @@
 //   - 数字位置上 O/o→0、I/l/|→1、S→5、B→8、Z→2；
 //   - REF 那几个词的置信度低于 LOW_CONFIDENCE 标「请核对」（认错的那次 59，认对的 80～93）；
 //   - 一张图里有几条短信只认最后一条（2026-12-02 用户要求，见 parseSlipText）。
+// 钱包单（Wantok Wallet，2026-12-27）：同一句短信，但 Ref No 是 8-4-4-4-12 的长码
+//   （« from XX609 WalletPGK3.25 to BSP 0001356089 … Ref No: 63d0486b-6950-4108-8cb2-014ebf6bd42b »）。
+//   长码只会有 0-9 和 a-f，认成别的字母的按形近字纠回来（实测 b 会读成 h）；格式不完整就留空。
+//   它和银行那边的 REF 完全不同，怎么配对见 lib/slipRef.js 的 walletClaimsFor。
 
 const BSP_REF_DIGITS = 16;
 const LOW_CONFIDENCE = 85;
@@ -26,6 +30,28 @@ const fixDigits = (s) =>
     .replace(/B/g, "8")
     .replace(/Z/g, "2");
 
+// 长码的形近字。大写 B 只在整串是小写时才当成 8（单据上印的是小写）。
+const HEX_LOOKALIKE = { h: "b", o: "0", i: "1", l: "1", "|": "1", s: "5", z: "2", q: "9", G: "6", g: "9" };
+function fixHex(s) {
+  const lower = /[a-f]/.test(s);
+  return [...String(s)]
+    .map((c) => (lower && c === "B" ? "8" : HEX_LOOKALIKE[c] || HEX_LOOKALIKE[c.toLowerCase()] || c))
+    .join("");
+}
+const WALLET_REF_RE = (() => {
+  // 换行可能断在长码中间：每个字后面容一个空格；最后一组后面不能还连着字母数字。
+  const group = (n) => `((?:[0-9A-Za-z|]\\s?){${n}})`;
+  const dash = "[-\u2010-\u2015]\\s?";
+  return new RegExp(`^\\s*${[8, 4, 4, 4, 12].map(group).join(dash)}(?![0-9A-Za-z])`);
+})();
+/** 返回规范化后的 32 位长码（大写、无连字符），认不出给空串。 */
+function parseWalletRef(tail) {
+  const m = String(tail).match(WALLET_REF_RE);
+  if (!m) return "";
+  const hex = fixHex(m.slice(1).join("").replace(/\s/g, "")).toUpperCase();
+  return /^[0-9A-F]{32}$/.test(hex) ? hex : "";
+}
+
 function parseRef(flat) {
   // 「Ref No:」（短信）/「Reference Number :」（网银回执）。
   const m = flat.match(/\bRef(?:erence)?\s*(?:Number|N[o0])\s*[:;.]?\s*(.*)$/i);
@@ -37,7 +63,7 @@ function parseRef(flat) {
     digits += fixDigits(token);
     if (digits.length >= BSP_REF_DIGITS) break;
   }
-  return /^[0-9]{16}$/.test(digits) ? digits : "";
+  return /^[0-9]{16}$/.test(digits) ? digits : parseWalletRef(m[1]);
 }
 
 function parseAmount(flat) {
@@ -91,6 +117,11 @@ function refConfidence(words, ref) {
   let min = Infinity;
   for (const w of words) {
     const text = String(w?.text || "");
+    if (ref.length > BSP_REF_DIGITS) {
+      const hex = fixHex(text.replace(/[-\u2010-\u2015]/g, "")).toUpperCase();
+      if (hex.length >= 8 && ref.includes(hex)) min = Math.min(min, Number(w.confidence));
+      continue;
+    }
     if (!DIGIT_LIKE.test(text) || !/[0-9]/.test(text)) continue;
     const fixed = fixDigits(text);
     if (fixed.length >= 4 && ref.includes(fixed)) min = Math.min(min, Number(w.confidence));

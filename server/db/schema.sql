@@ -101,6 +101,12 @@ CREATE TABLE IF NOT EXISTS bank_ledger (
   slip_ref TEXT NOT NULL DEFAULT '',
   -- 手续费行（status = 'bank fee'）指向它那笔转账的 id，普通行为 0（CONTEXT.md「提现 / 转账手续费」）。
   fee_of_id INTEGER NOT NULL DEFAULT 0,
+  -- 由进账登记（unclaim）认领转来的 deposit 才有值 = 原来的到账时间；删掉它时变回 unclaim（lib/bankIns.js）。
+  claim_entry_time TEXT NOT NULL DEFAULT '',
+  -- 进账登记的种类：'wallet' = 钱包进账（Wantok Wallet），银行 REF 和顾客单据上的长码不同；空 = 普通。
+  bank_in_kind TEXT NOT NULL DEFAULT '',
+  -- 钱包进账被认领后记顾客单据上的长码（slip_ref 仍是银行那边的 REF），查重用。
+  payer_ref TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -132,6 +138,9 @@ CREATE TABLE IF NOT EXISTS bank_ledger_deleted (
   transfer_group_id TEXT NOT NULL DEFAULT '',
   slip_ref TEXT NOT NULL DEFAULT '',
   fee_of_id INTEGER NOT NULL DEFAULT 0,
+  claim_entry_time TEXT NOT NULL DEFAULT '',
+  bank_in_kind TEXT NOT NULL DEFAULT '',
+  payer_ref TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL DEFAULT '',
   updated_at TEXT NOT NULL DEFAULT '',
   deleted_at TEXT NOT NULL DEFAULT (datetime('now')),
@@ -247,6 +256,10 @@ CREATE TABLE IF NOT EXISTS bank_tx_pending (
   ocr_account TEXT NOT NULL DEFAULT '',
   ocr_ref_conf INTEGER NOT NULL DEFAULT -1,
   ocr_at TEXT NOT NULL DEFAULT '',
+  auto_claim_blocked INTEGER NOT NULL DEFAULT 0,
+  auto_claim_error TEXT NOT NULL DEFAULT '',
+  -- 正在回写盘方的审批占着什么（lib/approvalHolds.js，JSON）；有结果就清空，重启时读回来。
+  approval_hold TEXT NOT NULL DEFAULT '',
   UNIQUE(company_id, tx_id)
 );
 

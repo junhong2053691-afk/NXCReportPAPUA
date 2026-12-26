@@ -74,28 +74,47 @@ function accessDeniedError(module, rawMsg) {
   return err;
 }
 
-async function apiCall(module, extra = {}, attempt = 1, companyId) {
+// 发一次只读请求，拿回正文。hedgeMs：这么久还没回就再发一个一样的，谁先成功用谁——盘方偶尔一个请求慢几秒，
+// 不该让那几秒里的新单都跟着等。第一个很快就失败的（断网、5xx）不补发，照旧立刻报错。
+async function fetchText(apiUrl, form, timeoutMs, hedgeMs) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let hedgeTimer;
+  const shot = async () => {
+    const res = await fetch(apiUrl, { method: "POST", body: form, signal: controller.signal });
+    if (!res.ok && res.status >= 500) throw new Error("HTTP " + res.status);
+    return res.text();
+  };
+  try {
+    const first = shot();
+    if (!hedgeMs) return await first;
+    const slow = Symbol("slow");
+    const early = await Promise.race([first, new Promise((resolve) => (hedgeTimer = setTimeout(resolve, hedgeMs, slow)))]);
+    if (early !== slow) return early;
+    return await Promise.any([first, shot()]);
+  } catch (e) {
+    throw e instanceof AggregateError ? e.errors[0] : e;
+  } finally {
+    clearTimeout(timer);
+    clearTimeout(hedgeTimer);
+    if (hedgeMs) controller.abort(); // 慢的那个不等了
+  }
+}
+
+// opts.timeoutMs / opts.maxAttempts / opts.hedgeMs：只有接单线用（lib/intakeHealth.js）——它自己管重试节奏，这里失败要马上回去。
+async function apiCall(module, extra = {}, attempt = 1, companyId, opts = {}) {
   const cid = companyId || extra.companyId;
   if (!cid) throw new Error("companyId required");
   const params = { ...extra };
   delete params.companyId;
   const { form, apiUrl } = buildFormData(cid, module, params);
-  const timeoutMs = Number(loadCfg().apiTimeoutMs || 25000);
+  const timeoutMs = Number(opts.timeoutMs || loadCfg().apiTimeoutMs || 25000);
+  const attemptsLimit = (n) => (opts.maxAttempts ? Math.min(n, opts.maxAttempts) : n);
 
   // --- network layer: timeout + retry on transient network/HTTP failures ---
   let text;
   try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    try {
-      const res = await fetch(apiUrl, { method: "POST", body: form, signal: controller.signal });
-      if (!res.ok && res.status >= 500) {
-        throw new Error("HTTP " + res.status);
-      }
-      text = await res.text();
-    } finally {
-      clearTimeout(timer);
-    }
+    text = await fetchText(apiUrl, form, timeoutMs, Number(opts.hedgeMs || 0));
   } catch (netErr) {
     const timedOut = netErr && netErr.name === "AbortError";
     const cause = netErr?.cause?.code || netErr?.cause?.message || "";
@@ -105,10 +124,10 @@ async function apiCall(module, extra = {}, attempt = 1, companyId) {
     // VPN route changes can reset several requests in a row. Give immediate
     // socket failures a longer retry window, and stagger companies so all four
     // do not reconnect to the shared platform edge at the exact same moment.
-    const maxAttempts = timedOut ? MAX_API_ATTEMPTS : MAX_TRANSIENT_NETWORK_ATTEMPTS;
+    const maxAttempts = attemptsLimit(timedOut ? MAX_API_ATTEMPTS : MAX_TRANSIENT_NETWORK_ATTEMPTS);
     if (attempt < maxAttempts) {
       await sleep(Math.min(600 * attempt, 3000) + retryJitterMs(cid));
-      return apiCall(module, params, attempt + 1, cid);
+      return apiCall(module, params, attempt + 1, cid, opts);
     }
     throw new Error(module + " network error: " + reason);
   }
@@ -117,9 +136,9 @@ async function apiCall(module, extra = {}, attempt = 1, companyId) {
   try {
     json = JSON.parse(text);
   } catch {
-    if (attempt < MAX_API_ATTEMPTS) {
+    if (attempt < attemptsLimit(MAX_API_ATTEMPTS)) {
       await sleep(700 * attempt);
-      return apiCall(module, params, attempt + 1, cid);
+      return apiCall(module, params, attempt + 1, cid, opts);
     }
     throw new Error(module + " invalid JSON response");
   }
@@ -135,9 +154,9 @@ async function apiCall(module, extra = {}, attempt = 1, companyId) {
       throw accessDeniedError(module, msg);
     }
     // Other API errors (rate limit / transient server hiccups): retry with backoff.
-    if (attempt < MAX_API_ATTEMPTS) {
+    if (attempt < attemptsLimit(MAX_API_ATTEMPTS)) {
       await sleep(900 * attempt);
-      return apiCall(module, params, attempt + 1, cid);
+      return apiCall(module, params, attempt + 1, cid, opts);
     }
     throw new Error(module + " failed: " + msg);
   }
@@ -202,7 +221,7 @@ async function fetchAllPages(module, extra = {}, pickRows, opts = {}) {
   delete params.companyId;
   for (let i = 0; i < maxPages; i++) {
     const pageIndex = startPage + i;
-    const data = await apiCall(module, { ...params, pageIndex, pageSize }, 1, companyId);
+    const data = await apiCall(module, { ...params, pageIndex, pageSize }, 1, companyId, opts.api);
     if (pagesFetched === 0) totalPage = Number(data.totalPage || data.totalPages || 1);
     if (pageIndex >= totalPage) break;
     const rows = pickRows(data);

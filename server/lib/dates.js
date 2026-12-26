@@ -14,6 +14,26 @@ const DEFAULT_TZ = "Australia/Sydney";
 
 let TZ = DEFAULT_TZ;
 
+// Intl.DateTimeFormat 建一个要几十微秒，这几个函数每个请求都会用到，按时区留着复用（换时区就清）。
+let dayFormatter = null;
+let wallFormatter = null;
+let midnights = new Map(); // dateKey → localMidnightUtc 的结果
+function dayFormat() {
+  return (dayFormatter ||= new Intl.DateTimeFormat("en-CA", { timeZone: TZ }));
+}
+function wallFormat() {
+  return (wallFormatter ||= new Intl.DateTimeFormat("en-CA", {
+    timeZone: TZ,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  }));
+}
+
 /** 这个时区名 Intl 认不认。认不出的名字一律当非法，不要让它进 TZ。 */
 function isValidTimezone(tz) {
   try {
@@ -37,20 +57,23 @@ function setTimezone(tz) {
   const name = String(tz || "").trim();
   if (!name || !isValidTimezone(name)) return TZ;
   TZ = name;
+  dayFormatter = null;
+  wallFormatter = null;
+  midnights = new Map();
   return TZ;
 }
 
 function todayKey() {
   // en-CA 不是语言选择：它是拿到 YYYY-MM-DD 这个 ISO 日期键的办法，给 API 参数和
   // <input type="date"> 用。不要换成别的 locale，所有日期筛选都会坏。
-  return new Date().toLocaleDateString("en-CA", { timeZone: TZ });
+  return dayFormat().format(new Date());
 }
 
 function dateKeyFromIso(iso) {
   if (!iso) return "";
   const ms = Date.parse(iso);
   if (isNaN(ms)) return "";
-  return new Date(ms).toLocaleDateString("en-CA", { timeZone: TZ });
+  return dayFormat().format(new Date(ms));
 }
 
 function shiftDateKey(dateKey, deltaDays) {
@@ -72,16 +95,7 @@ function shiftDateKey(dateKey, deltaDays) {
  */
 function formatWallClock(iso) {
   const ms = Date.parse(iso || new Date().toISOString());
-  const parts = new Intl.DateTimeFormat("en-CA", {
-    timeZone: TZ,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hour12: false,
-  }).formatToParts(new Date(ms));
+  const parts = wallFormat().formatToParts(new Date(ms));
   const get = (t) => parts.find((p) => p.type === t)?.value || "00";
   return `${get("year")}-${get("month")}-${get("day")} ${get("hour")}:${get("minute")}:${get("second")}`;
 }
@@ -103,19 +117,12 @@ const DATE_KEY_RE = /^\d{4}-\d{2}-\d{2}$/;
  */
 function localMidnightUtc(dateKey) {
   if (!DATE_KEY_RE.test(String(dateKey || ""))) return null;
+  const known = midnights.get(dateKey);
+  if (known) return known;
   const [year, month, day] = dateKey.split("-").map(Number);
   const target = Date.UTC(year, month - 1, day, 0, 0, 0);
   let guess = target;
-  const formatter = new Intl.DateTimeFormat("en-CA", {
-    timeZone: TZ,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hour12: false,
-  });
+  const formatter = wallFormat();
   for (let i = 0; i < 3; i += 1) {
     const parts = formatter.formatToParts(new Date(guess));
     const value = (type) => Number(parts.find((part) => part.type === type)?.value || 0);
@@ -129,7 +136,10 @@ function localMidnightUtc(dateKey) {
     );
     guess += target - represented;
   }
-  return new Date(guess).toISOString().slice(0, 19).replace("T", " ");
+  const result = new Date(guess).toISOString().slice(0, 19).replace("T", " ");
+  if (midnights.size > 1000) midnights.clear();
+  midnights.set(dateKey, result);
+  return result;
 }
 
 function monthBounds(dateKey, today) {
