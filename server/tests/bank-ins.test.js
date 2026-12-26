@@ -2,7 +2,8 @@
 // - 每笔进账登记成一条 unclaim：马上进余额；同公司同一个 REF 只能登记一次；
 // - 已审批入账的 REF 再贴会跳过，金额 / 户口和那边不同要标出来；一行填错不连累别的行；
 // - 封禁户能登记、归档户不行；别家公司的户口、登记互相看不见；
-// - 编辑 / 手录 / 调钱弹窗 / 恢复都走同一份查重。
+// - 编辑 / 手录 / 调钱弹窗 / 恢复都走同一份查重；
+// - 登记池里能当场改（PUT /bank-ins/:id），只改还没认领的。
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const app = require("./helpers/bankInsApp").createApp("bank-ins");
@@ -263,4 +264,97 @@ test("REF 正在某张单的审批里提交到平台时：登记那一行跳过�
   assert.equal(app.byRef(REF(40)).length, 0);
   release();
   assert.equal((await app.register(bankA, [{ slip_ref: REF(40), amount: "5" }])).body.results[0].status, "registered");
+});
+
+const edit = (id, body) => app.req("PUT", `/bank-ins/${id}`, body);
+const ledgerRow = (id) => app.db().prepare("SELECT * FROM bank_ledger WHERE id = ?").get(id);
+const registerOne = async (bankId, row, extra) => (await app.register(bankId, [row], extra)).body.results[0].ledger_id;
+
+test("登记池里当场改：REF / 金额 / 户口 / 时间 / 钱包都能改，两户余额跟着走，没带的栏不动，写审计", async () => {
+  const id = await registerOne(bankA, { slip_ref: REF(700), amount: "100" }, { entry_time: "2026-12-20 08:00" });
+  const [a, b] = [app.balance(bankA), app.balance(bankB)];
+  const woken = [];
+  const off = onPendingChanged((cid, reasons) => woken.push([cid, ...reasons]));
+  const r = await edit(id, { slip_ref: ` ${REF(701)} `, amount: "1,000.50" });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.deepEqual([r.body.row.slip_ref, r.body.row.amount_in, r.body.row.entry_time, r.body.row.bank_account_id], [REF(701), 1000.5, "2026-12-20 08:00:00", bankA]);
+  assert.equal(app.balance(bankA), a + 900.5);
+  await new Promise((res) => setImmediate(res));
+  off();
+  assert.deepEqual(woken, [["alpha", "bank_in"]], "接单区要重画、自动配对要醒");
+  const audit = app.lastAudit("ledger.updated");
+  assert.equal(audit.actor_username, "ops");
+  assert.deepEqual(audit.metadata.changed_fields.sort(), ["amount_in", "slip_ref"]);
+
+  assert.equal((await edit(id, { bank_account_id: bankB, entry_time: "2026-12-21 09:30" })).status, 200);
+  assert.equal(ledgerRow(id).entry_time, "2026-12-21 09:30:00");
+  assert.match(ledgerRow(id).bank_acc, /BSP111/);
+  assert.equal(app.balance(bankA), a - 100);
+  assert.equal(app.balance(bankB), b + 1000.5);
+
+  assert.equal((await edit(id, { wallet: true, slip_ref: "a#77" })).status, 200);
+  assert.equal(ledgerRow(id).bank_in_kind, "wallet");
+  assert.equal((await edit(id, { wallet: false })).status, 400, "取消钱包后 REF 要合普通格式");
+  assert.equal((await edit(id, { wallet: false, slip_ref: REF(701) })).status, 200);
+  const at = ledgerRow(id);
+  assert.equal((await edit(id, { amount: "1000.5" })).status, 200);
+  assert.deepEqual(ledgerRow(id), at, "没真的改就不写");
+});
+
+test("登记池里改：REF 重复 / 格式错 / 金额错 / 未来时间 / 归档户 / 别家户口都拦下，一栏错整笔不动", async () => {
+  await registerOne(bankA, { slip_ref: REF(710), amount: "10" });
+  const id = await registerOne(bankA, { slip_ref: REF(711), amount: "10" });
+  const before = ledgerRow(id);
+  const archived = app.addBank("BSP444", "5005555555");
+  app.setLifecycle(archived, "archived");
+  for (const [body, status] of [
+    [{ slip_ref: REF(710), amount: "11" }, 409],
+    [{ slip_ref: "", amount: "11" }, 400],
+    [{ slip_ref: "1#2" }, 400],
+    [{ amount: "0" }, 400],
+    [{ amount: "1.234" }, 400],
+    [{ entry_time: "2099-01-01 00:00" }, 400],
+    [{ entry_time: " " }, 400],
+    [{ bank_account_id: archived }, 400],
+    [{ bank_account_id: bankBeta }, 400],
+    [{ bank_account_id: 0 }, 400],
+  ]) {
+    assert.equal((await edit(id, body)).status, status, JSON.stringify(body));
+  }
+  assert.deepEqual(ledgerRow(id), before);
+  app.company = "beta";
+  assert.equal((await edit(id, { amount: "11" })).status, 409, "别家公司改不到");
+  app.company = "alpha";
+  assert.deepEqual(ledgerRow(id), before);
+
+  // 封禁户登记得了，也改得过去；归档之后金额不能再动，REF 还能改。
+  const banned = app.addBank("BSP555", "6006666666");
+  app.setLifecycle(banned, "banned");
+  assert.equal((await edit(id, { bank_account_id: banned })).status, 200);
+  app.setLifecycle(banned, "archived");
+  assert.equal((await edit(id, { amount: "11" })).status, 409);
+  assert.equal((await edit(id, { bank_account_id: bankA })).status, 409);
+  assert.equal((await edit(id, { slip_ref: REF(712) })).status, 200);
+});
+
+test("登记池里改：只认还没认领的。已转成 deposit / 已删除 409，审批途中 409，绝不改到入账的流水", async () => {
+  const id = await registerOne(bankA, { slip_ref: REF(720), amount: "10" });
+  const release = placeHold("alpha", "BUSY-2", { ref: REF(720) });
+  const busy = await edit(id, { amount: "11" });
+  assert.equal(busy.status, 409);
+  assert.match(busy.body.error, /BUSY-2/);
+  release();
+  app.db().prepare("UPDATE bank_ledger SET status = 'deposit', tx_id = 'C-720' WHERE id = ?").run(id);
+  const before = ledgerRow(id);
+  const gone = await edit(id, { amount: "11" });
+  assert.equal(gone.status, 409);
+  assert.equal(gone.body.code, "BANK_IN_GONE");
+  assert.deepEqual(ledgerRow(id), before);
+  assert.equal((await edit(999999, { amount: "11" })).status, 409);
+});
+
+test("登记池里改对 REF 后告诉员工哪张单在等", async () => {
+  app.addDeposit("WAIT-2", 70, { slipRef: REF(730) });
+  const id = await registerOne(bankA, { slip_ref: REF(731), amount: "70" });
+  assert.equal((await edit(id, { slip_ref: REF(730) })).body.pending_tx, "WAIT-2");
 });

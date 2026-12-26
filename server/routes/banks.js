@@ -72,6 +72,7 @@ const {
 } = require("../lib/slipRef");
 const {
   registerBankIns,
+  updateBankIn,
   bankInsUsed,
   listUnclaimed,
   countUnclaimed,
@@ -453,6 +454,14 @@ router.post("/bank-ins", (req, res) => {
     const cid = companyId(req);
     const result = registerBankIns(getDb(), cid, req.body || {}, actorFromRequest(req));
     res.json({ ...result, unclaimed_count: countUnclaimed(getDb(), cid) });
+  } catch (e) {
+    res.status(e.status || 500).json({ error: e.message, code: e.code });
+  }
+});
+// 登记打错了，在登记池里当场改。只改还没认领的（已认领 409），规矩与登记时同一份。
+router.put("/bank-ins/:id", (req, res) => {
+  try {
+    res.json(updateBankIn(getDb(), companyId(req), req.params.id, req.body || {}, actorFromRequest(req)));
   } catch (e) {
     res.status(e.status || 500).json({ error: e.message, code: e.code });
   }

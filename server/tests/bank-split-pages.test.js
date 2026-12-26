@@ -180,6 +180,10 @@ test("进账登记池常驻在交易页：表单和未认领名单都在，没�
   assert.match(ledger, /BankIns\?\.syncList\(tx\.unclaimed_sig\)/);
   assert.match(bankIns, /"company-changed"[\s\S]*companyEpoch \+= 1;[\s\S]*resetRows\(\);/);
   assert.match(bankIns, /if \(epoch !== companyEpoch\) return;/);
+  // 点一笔就地改（2026-12-27），不跳交易记录；正在改的那一笔后台刷新绝不重画。
+  assert.match(bankIns, /<button type="button" class="bank-in-item-edit">编辑/);
+  assert.match(bankIns, /if \(el !== editing\.el\) el\.remove\(\);/);
+  assert.match(bankIns, /"company-changed"[\s\S]*editing = null;/);
 });
 
 test("接单区不折叠：没有折叠按钮、没有折叠状态", () => {

@@ -187,6 +187,11 @@
 >   **登记池取代今日报表（2026-12-27 用户要求）**：交易页不再画 REPORT（`renderReportPanel` / TOTAL WIN/LOSE 那套前端已删），登记弹窗与按钮也没了。
 >   **后端 `/daily-report` 与 `loadDailyReport` 保留**——渠道余额、TOTAL BALANCE、对平报警都靠它。名单靠 `GET /pending-tx` 的 `unclaimed_sig` 判断要不要重拉，
 >   这个指纹也在接单区指纹里，所以别人登记 / 认领后大家的池马上更新，待审单为 0 时也一样。
+>   **登记池就地改（2026-12-27 用户要求）**：点未认领那一笔就地展开，`PUT /bank-ins/:id`（`bankIns.updateBankIn`）只改还没认领的（否则 409 `BANK_IN_GONE`），
+>   前端只送真改过的栏。**别改用 `PUT /ledger/:id`**：它会改到刚被认领的 deposit、不收封禁户、改不了钱包标记。
+>   后台刷新名单时正在改的那个节点（`editing.el`）绝不重画，只换它前后的行。
+>   **名单指纹会变回旧值**（登记一笔又被认领 = 登记之前的指纹）：`syncList` 的 `askedSig` 只表示「正在拉」，拉完必须清掉，
+>   否则登记的那台电脑一直挂着已认领的那笔、别的电脑正常。测试 `bank-ins-pool-refresh.test.js`（整份 `bank-ins.js` 跑在假 DOM 上）。
 > - **钱包进账（2026-12-27 用户定，规矩见 `CONTEXT.md`「钱包进账」）**：Wantok Wallet 顾客单据与银行的 REF 完全不同，按金额 + 收款户口配，**人按审批，`autoClaim.js` 明确排除，别放开**。
 >   `bank_ledger.bank_in_kind='wallet'`、`payer_ref` = 顾客单据的长码。规则都在 `lib/slipRef.js`（`walletClaimsFor` / `resolveWalletClaim` / `findPayerRefConflict`），
 >   审批请求带 `claim_ledger_id`（0 = 都不是）。占位除长码外也占银行 REF（`approvalHolds.js` 的 `claimRef`，落库与重启恢复都带），

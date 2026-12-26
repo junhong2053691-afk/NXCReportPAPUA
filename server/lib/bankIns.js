@@ -2,6 +2,7 @@
 //
 // 银行每进一笔钱，员工就把「户口 + REF + 金额」登记成一条 unclaim 流水。它就是「银行 REF 库」，不另建表：
 //   - 登记（registerBankIns）：马上进余额与 DEPOSIT（unclaim 现有口径）；同公司同一个 REF 只能登记一次；
+//   - 改登记（updateBankIn）：打错了在登记池里当场改，只认还没认领的；
 //   - 认领（convertUnclaimToDeposit）：充值单按 REF 配到它，审批时**同一行就地转成 deposit**——
 //     钱从头到尾只有一行，不会记两次，也不用员工回头删 unclaim；
 //   - 撤回（revertDepositToUnclaim）：删掉认领来的 deposit = 变回 unclaim，钱还在户口里，只是不知道是谁的。
@@ -10,13 +11,13 @@
 
 const { refreshBankBalance } = require("./bankReport");
 const { cachedStmt } = require("./stmtCache");
-const { SQL_OPERATING } = require("./bankLifecycle");
+const { SQL_OPERATING, isArchived } = require("./bankLifecycle");
 const { formatWallClock, todayKey } = require("./dates");
 const { cleanLedgerName } = require("./displayName");
 const { notifyPendingChanged } = require("./pendingEvents");
-const { LEDGER_FIELDS, appendAuditEvent, ledgerRefs, pickFields, runAtomic } = require("./auditLog");
+const { LEDGER_FIELDS, appendAuditEvent, diffFields, ledgerRefs, pickFields, runAtomic } = require("./auditLog");
 const {
-  normalizeSlipRef, bankInRefProblem, findSlipRefConflict, isUnclaimStatus, assertRefNotHeld,
+  normalizeSlipRef, bankInRefProblem, findSlipRefConflict, isUnclaimStatus, assertRefNotHeld, assertRefUnused,
   WALLET_KIND, isWalletSlipRef, walletClaimsFor,
 } = require("./slipRef");
 
@@ -37,6 +38,46 @@ function amountCents(raw) {
 }
 
 const money = (cents) => (cents / 100).toFixed(2);
+const AMOUNT_PROBLEM = "金额要大于 0，最多两位小数";
+
+/** 能登记进账的户口：运营中或封禁中（突然被封时漏登的钱，之后客人来认领才配得上），归档的不行。 */
+function bankForEntry(db, companyId, id) {
+  const bank = db
+    .prepare(`SELECT * FROM bank_accounts WHERE id = ? AND company_id = ? AND (${SQL_OPERATING} OR lifecycle_status = 'banned')`)
+    .get(Number(id || 0), companyId);
+  if (!bank) throw httpError(400, "请选择进账的户口（已归档的不行）");
+  return bank;
+}
+
+function parseEntryTime(raw) {
+  const { normalizeSqlDateTime } = require("./bankApply");
+  const entryTime = normalizeSqlDateTime(raw);
+  if (!entryTime) throw httpError(400, "到账日期或时间无效");
+  if (entryTime > formatWallClock(new Date(Date.now() + FUTURE_SLACK_MS).toISOString())) {
+    throw httpError(400, "到账时间不能晚于现在");
+  }
+  return entryTime;
+}
+
+/** 接单区里正等着这笔钱的单号，没有返回空串。钱包进账按金额 + 账号找，不看 REF。 */
+function waitingTxFor(db, companyId, ledger, bank) {
+  if (ledger.bank_in_kind !== WALLET_KIND) {
+    if (!ledger.slip_ref) return "";
+    const hit = cachedStmt(
+      db,
+      `SELECT tx_id FROM bank_tx_pending
+       WHERE company_id = ? AND state = 'pending' AND tx_type = 'DEPOSIT' AND slip_ref = ? ORDER BY id ASC LIMIT 1`
+    ).get(companyId, ledger.slip_ref);
+    return String(hit?.tx_id || "");
+  }
+  const hit = cachedStmt(
+    db,
+    `SELECT tx_id, tx_type, amount, slip_ref, ocr_account FROM bank_tx_pending
+     WHERE company_id = ? AND state = 'pending' AND tx_type = 'DEPOSIT' AND LENGTH(slip_ref) = 32 ORDER BY id ASC`
+  ).all(companyId).find((p) => isWalletSlipRef(p.slip_ref)
+    && walletClaimsFor([{ ...ledger, account_number: bank?.account_number }], p, p.slip_ref).length);
+  return String(hit?.tx_id || "");
+}
 
 /**
  * 批量登记进账。input = { bank_account_id, entry_time?, rows: [{ slip_ref, amount, wallet? }] }。
@@ -45,37 +86,18 @@ const money = (cents) => (cents / 100).toFixed(2);
  *   registered 已登记 / duplicate 已经登记过 / already_in 这个 REF 已审批入账 / invalid 没登记（message 说原因）。
  *   mismatch = 重复的那条和这次贴的金额或户口不同（两边总有一边打错了，页面标红）。
  *   pending_tx = 接单区里正等着这笔钱的单。
- * 封禁户口也能登记（突然被封时漏登的钱，之后客人来认领才配得上）；归档的不行。
  */
 function registerBankIns(db, companyId, input, actor) {
-  const { insertLedger, bankAccLabel, normalizeSqlDateTime, nowSql } = require("./bankApply");
+  const { insertLedger, bankAccLabel, nowSql } = require("./bankApply");
   const body = input || {};
-  const bank = db
-    .prepare(`SELECT * FROM bank_accounts WHERE id = ? AND company_id = ? AND (${SQL_OPERATING} OR lifecycle_status = 'banned')`)
-    .get(Number(body.bank_account_id || 0), companyId);
-  if (!bank) throw httpError(400, "请选择进账的户口（已归档的不行）");
+  const bank = bankForEntry(db, companyId, body.bank_account_id);
   const requested = String(body.entry_time || "").trim();
-  const entryTime = requested ? normalizeSqlDateTime(requested) : nowSql();
-  if (!entryTime) throw httpError(400, "到账日期或时间无效");
-  if (entryTime > formatWallClock(new Date(Date.now() + FUTURE_SLACK_MS).toISOString())) {
-    throw httpError(400, "到账时间不能晚于现在");
-  }
+  const entryTime = requested ? parseEntryTime(requested) : nowSql();
   const rows = Array.isArray(body.rows) ? body.rows : [];
   if (!rows.length) throw httpError(400, "请至少填一笔进账");
   if (rows.length > MAX_ROWS) throw httpError(400, `一次最多登记 ${MAX_ROWS} 笔`);
 
   const label = bankAccLabel(bank);
-  const waiting = db.prepare(
-    `SELECT tx_id FROM bank_tx_pending
-     WHERE company_id = ? AND state = 'pending' AND tx_type = 'DEPOSIT' AND slip_ref = ? ORDER BY id ASC LIMIT 1`
-  );
-  // 正在等这笔钱的钱包单：按金额 + 账号找，不看 REF。
-  const waitingWallet = (ledger) =>
-    db.prepare(
-      `SELECT tx_id, tx_type, amount, slip_ref, ocr_account FROM bank_tx_pending
-       WHERE company_id = ? AND state = 'pending' AND tx_type = 'DEPOSIT' AND LENGTH(slip_ref) = 32 ORDER BY id ASC`
-    ).all(companyId).find((p) => isWalletSlipRef(p.slip_ref)
-      && walletClaimsFor([{ ...ledger, account_number: bank.account_number }], p, p.slip_ref).length);
   const results = runAtomic(db, () => {
     const saved = [];
     const out = rows.map((raw, index) => {
@@ -83,7 +105,7 @@ function registerBankIns(db, companyId, input, actor) {
       const cents = amountCents(raw?.amount);
       const row = { index, slip_ref: ref, amount: cents / 100, status: "invalid", message: "", mismatch: false, ledger_id: 0, pending_tx: "" };
       const kind = raw?.wallet === true || raw?.wallet === 1 ? WALLET_KIND : "";
-      const problem = bankInRefProblem(ref, kind) || (cents ? "" : "金额要大于 0，最多两位小数");
+      const problem = bankInRefProblem(ref, kind) || (cents ? "" : AMOUNT_PROBLEM);
       if (problem) return { ...row, message: problem };
       try {
         assertRefNotHeld(companyId, ref);
@@ -115,8 +137,7 @@ function registerBankIns(db, companyId, input, actor) {
         bank_in_kind: kind,
       });
       saved.push(ledger);
-      const waits = kind ? waitingWallet(ledger) : waiting.get(companyId, ref);
-      return { ...row, status: "registered", ledger_id: ledger.id, pending_tx: String(waits?.tx_id || "") };
+      return { ...row, status: "registered", ledger_id: ledger.id, pending_tx: waitingTxFor(db, companyId, ledger, bank) };
     });
     if (saved.length) {
       const total = saved.reduce((sum, r) => sum + Math.round(Number(r.amount_in) * 100), 0);
@@ -136,6 +157,86 @@ function registerBankIns(db, companyId, input, actor) {
   // 接单区要重画「已到账」，自动配对也靠它醒（services/autoClaim.js）。
   if (results.some((r) => r.status === "registered")) notifyPendingChanged(companyId, "bank_in");
   return { bank_acc: label, results };
+}
+
+/**
+ * 改一笔登记（登记池里打错了当场改）。input 只带要改的：{ slip_ref?, amount?, wallet?, bank_account_id?, entry_time? }，
+ * 没带的不动——别人刚改过的那一栏不会被页面上的旧值盖回去。规矩与登记时同一份；返回 { row, pending_tx }。
+ * **只改还没认领的**：审批 / 自动配对可能抢先一步，那时它已经是顾客的 deposit，一律 409，绝不改到入账的流水。
+ */
+function updateBankIn(db, companyId, id, input, actor) {
+  const { bankAccLabel } = require("./bankApply");
+  const body = input || {};
+  const existing = db.prepare("SELECT * FROM bank_ledger WHERE id = ? AND company_id = ?").get(Number(id || 0), companyId);
+  if (!existing || !isUnclaimStatus(existing.status) || String(existing.tx_id || "").trim()) {
+    throw httpError(409, "这笔已被认领或删除，不能在这里改了", { code: "BANK_IN_GONE" });
+  }
+  assertRefNotHeld(companyId, existing.slip_ref);
+  const next = { ...existing };
+  if (body.wallet !== undefined) next.bank_in_kind = body.wallet === true || body.wallet === 1 ? WALLET_KIND : "";
+  if (body.slip_ref !== undefined) next.slip_ref = normalizeSlipRef(body.slip_ref);
+  const refChanged = next.slip_ref !== String(existing.slip_ref || "");
+  if (refChanged || next.bank_in_kind !== String(existing.bank_in_kind || "")) {
+    const problem = bankInRefProblem(next.slip_ref, next.bank_in_kind);
+    if (problem) throw httpError(400, problem, { code: "SLIP_REF_INVALID" });
+  }
+  if (refChanged) assertRefUnused(db, companyId, next.slip_ref);
+  if (body.amount !== undefined) {
+    const cents = amountCents(body.amount);
+    if (!cents) throw httpError(400, AMOUNT_PROBLEM);
+    next.amount_in = cents / 100;
+  }
+  if (body.entry_time !== undefined) next.entry_time = parseEntryTime(body.entry_time);
+
+  const bankById = (bankId) => db.prepare("SELECT * FROM bank_accounts WHERE id = ? AND company_id = ?").get(Number(bankId || 0), companyId);
+  const oldBank = bankById(existing.bank_account_id);
+  let bank = oldBank;
+  if (body.bank_account_id !== undefined && Number(body.bank_account_id) !== Number(existing.bank_account_id)) {
+    bank = bankForEntry(db, companyId, body.bank_account_id);
+    next.bank_account_id = bank.id;
+    next.bank_acc = bankAccLabel(bank);
+  }
+  const amountChanged = Math.round(Number(existing.amount_in || 0) * 100) !== Math.round(Number(next.amount_in || 0) * 100);
+  const moneyMoved = amountChanged || bank !== oldBank;
+  // 归档户的余额不能在所有视图之外变动（同 PUT /ledger/:id）。
+  if (moneyMoved && oldBank && isArchived(oldBank)) {
+    throw httpError(409, "该渠道已归档，不能修改这行的金额；请先取消归档");
+  }
+  // 调钱记成别家代收的 unclaim，钱在 TRF 列、不在 IN：这里改金额会凭空多一笔。
+  if (moneyMoved && (Number(existing.trf_amount || 0) || Number(existing.help_amount || 0))) {
+    throw httpError(409, "这笔是调钱记的，请到交易记录改金额或户口");
+  }
+
+  const fields = ["slip_ref", "bank_in_kind", "amount_in", "entry_time", "bank_account_id", "bank_acc"];
+  const changes = diffFields(existing, next, fields);
+  if (!changes.changed.length) return { row: existing, pending_tx: "" };
+  const row = runAtomic(db, () => {
+    const result = db
+      .prepare(
+        `UPDATE bank_ledger SET ${fields.map((f) => `${f} = ?`).join(", ")}, updated_at = datetime('now')
+         WHERE id = ? AND company_id = ? AND LOWER(TRIM(status)) = 'unclaim' AND tx_id = ''`
+      )
+      .run(...fields.map((f) => next[f]), existing.id, companyId);
+    if (!result.changes) throw httpError(409, "这笔已被认领或删除，不能在这里改了", { code: "BANK_IN_GONE" });
+    if (existing.bank_account_id) refreshBankBalance(db, existing.bank_account_id);
+    if (next.bank_account_id && next.bank_account_id !== existing.bank_account_id) refreshBankBalance(db, next.bank_account_id);
+    const saved = db.prepare("SELECT * FROM bank_ledger WHERE id = ?").get(existing.id);
+    // 与交易记录页改流水同一个 action：OPERATOR 列的「最后修改人」认的就是它。
+    appendAuditEvent(db, {
+      companyId,
+      action: "ledger.updated",
+      source: "user",
+      actor,
+      summary: `修改进账登记 #${existing.id}`,
+      before: changes.before,
+      after: changes.after,
+      metadata: { changed_fields: changes.changed },
+      refs: ledgerRefs(saved),
+    });
+    return saved;
+  });
+  notifyPendingChanged(companyId, "bank_in");
+  return { row, pending_tx: waitingTxFor(db, companyId, row, bank) };
 }
 
 /** 这家公司用过进账登记没有：没用过的公司，接单区不挂「库里没有这笔」（否则每张单都挂，等于没挂）。 */
@@ -238,6 +339,7 @@ function revertDepositToUnclaim(db, row) {
 module.exports = {
   UNCLAIMED_SQL,
   registerBankIns,
+  updateBankIn,
   bankInsUsed,
   listUnclaimed,
   countUnclaimed,
